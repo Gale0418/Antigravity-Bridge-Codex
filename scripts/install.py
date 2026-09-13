@@ -57,6 +57,40 @@ def unique_backup_path(parent: Path, prefix: str) -> Path:
     raise RuntimeError(f"Unable to reserve a unique backup path in {parent}")
 
 
+def sync_staged_items_transactional(stage: Path, destination_root: Path, items: tuple[str, ...]) -> None:
+    """Replace managed top-level items when Windows locks the plugin root directory."""
+    backup_root = create_stage_directory(destination_root.parent, f"hot-backup-{destination_root.name}-")
+    applied: list[tuple[Path, Path, bool]] = []
+    try:
+        for item in items:
+            staged = stage / item
+            current = destination_root / item
+            backup = backup_root / item
+            had_current = current.exists() or current.is_symlink()
+            if had_current:
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                current.replace(backup)
+            try:
+                if staged.exists() or staged.is_symlink():
+                    staged.replace(current)
+            except Exception:
+                if had_current and (backup.exists() or backup.is_symlink()):
+                    backup.replace(current)
+                raise
+            applied.append((current, backup, had_current))
+    except Exception:
+        for current, backup, had_current in reversed(applied):
+            try:
+                remove_path_strict(current)
+                if had_current and (backup.exists() or backup.is_symlink()):
+                    backup.replace(current)
+            except Exception as rollback_error:
+                print(f"Warning: hot-sync rollback failed for {current}: {rollback_error}", file=sys.stderr)
+        raise
+    finally:
+        remove_path_best_effort(backup_root)
+
+
 def sync_items_transactional(source_root: Path, destination_root: Path, items: tuple[str, ...]) -> None:
     """Stage a complete copy, restoring an existing install if copying fails."""
     destination_root.parent.mkdir(parents=True, exist_ok=True)
@@ -69,12 +103,23 @@ def sync_items_transactional(source_root: Path, destination_root: Path, items: t
                 copy_fresh_item(source, stage / item)
         if destination_root.exists():
             backup = unique_backup_path(destination_root.parent, f"backup-{destination_root.name}-")
-            destination_root.replace(backup)
+            try:
+                destination_root.replace(backup)
+            except PermissionError:
+                backup = None
+                sync_staged_items_transactional(stage, destination_root, items)
+                return
         stage.replace(destination_root)
-    except Exception:
+    except Exception as original_error:
         if backup is not None and backup.exists():
-            remove_path_best_effort(destination_root)
-            backup.replace(destination_root)
+            try:
+                remove_path_strict(destination_root)
+                backup.replace(destination_root)
+            except Exception as rollback_error:
+                print(
+                    f"Warning: rollback cleanup failed for {destination_root}: {rollback_error}",
+                    file=sys.stderr,
+                )
         raise
     finally:
         remove_path_best_effort(stage)
@@ -196,12 +241,21 @@ def run_native_best_effort(executable: Path, *arguments: str) -> None:
         return
 
 
-def remove_path_best_effort(path: Path) -> None:
+def remove_path_strict(path: Path) -> None:
     if path.exists() or path.is_symlink():
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
         else:
             path.unlink()
+    if path.exists() or path.is_symlink():
+        raise OSError(f"Path still exists after removal: {path}")
+
+
+def remove_path_best_effort(path: Path) -> None:
+    try:
+        remove_path_strict(path)
+    except Exception as error:
+        print(f"Warning: cleanup failed for {path}: {error}", file=sys.stderr)
 
 
 def remove_legacy_install(codex_home: Path, codex_executable: Path | None) -> None:

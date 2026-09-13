@@ -63,7 +63,7 @@ def install_trust_capsule(codex_home: Path) -> Path:
     updated = _replace_managed_block(existing, TRUST_BODY)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".abc.tmp")
-    temporary.write_text(updated, encoding="utf-8", newline="\n")
+    temporary.write_bytes(updated.replace("\r\n", "\n").encode("utf-8"))
     os.replace(temporary, path)
     return path
 
@@ -81,6 +81,9 @@ def _copy_rust_workspace(source_root: Path, destinations: list[Path]) -> None:
 
 def _cargo_1981() -> list[str] | None:
     cargo = shutil.which("cargo")
+    if not cargo:
+        standard_cargo = Path.home() / ".cargo" / "bin" / ("cargo.exe" if os.name == "nt" else "cargo")
+        cargo = str(standard_cargo) if standard_cargo.is_file() else None
     if not cargo:
         return None
     command = [cargo, "+1.98.1"]
@@ -130,12 +133,18 @@ def install_supervisor(binary: Path | None, destinations: list[Path]) -> bool:
     return True
 
 
-def refresh_installed_plugin_version(legacy, codex_home: Path, plugin_root: Path) -> None:
+def refresh_installed_plugin_version(
+    legacy, codex_home: Path, plugin_root: Path, source_root: Path
+) -> None:
     manifest_path = plugin_root / ".codex-plugin" / "plugin.json"
     if not manifest_path.is_file():
         return
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["version"] = f"0.2.0+codex.{datetime.now().strftime('%Y%m%d%H%M%S')}"
+    source_manifest_path = source_root / ".codex-plugin" / "plugin.json"
+    source_manifest = json.loads(source_manifest_path.read_text(encoding="utf-8"))
+    source_version = str(source_manifest.get("version", "0.2.0"))
+    base_version = source_version.split("+", 1)[0]
+    manifest["version"] = f"{base_version}+codex.{datetime.now().strftime('%Y%m%d%H%M%S')}"
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     codex_executable = legacy.get_codex_executable(codex_home)
@@ -184,7 +193,7 @@ def main() -> int:
     destinations = [path for path in (skill_root, plugin_root) if path.exists()]
     _copy_rust_workspace(source_root, destinations)
     built = install_supervisor(built_binary, destinations)
-    refresh_installed_plugin_version(legacy, codex_home, plugin_root)
+    refresh_installed_plugin_version(legacy, codex_home, plugin_root, source_root)
     trust_path = install_trust_capsule(codex_home)
     print(f"Installed managed delegation trust capsule: {trust_path}")
     print(f"Rust supervisor active: {built}")

@@ -33,8 +33,12 @@ from typing import Any, Callable
 
 SERVICE_PREFIX = "http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}"
 DEFAULT_WAIT_PATTERN = r"(?s).+"
-DEFAULT_AGY_MODEL = "gemini-3.6-flash-high"
-KNOWN_MODEL_ENUMS = {DEFAULT_AGY_MODEL: "MODEL_PLACEHOLDER_M71"}
+DEFAULT_AGY_MODEL = "gemini-3.8-flash-high"
+KNOWN_MODEL_ENUMS = {
+    "gemini-3.6-flash-high": "MODEL_PLACEHOLDER_M71",
+    "gemini-3.7-flash-high": "MODEL_PLACEHOLDER_M298",
+    "gemini-3.8-flash-high": "MODEL_PLACEHOLDER_M318",
+}
 
 DELIVERY_PENDING = {"PREPARING", "IN_PROGRESS", "DELIVERING", "DELIVERY_UNKNOWN", "ACCEPTED_PENDING", "INPUT_REQUIRED"}
 
@@ -1449,17 +1453,77 @@ def fetch_model_catalog(executable: str = "", force_refresh: bool = False) -> li
     return models
 
 
+def fetch_rpc_model_catalog(timeout_seconds: float = 5.0) -> list[dict[str, str]]:
+    """Read the live model registry when the optional agy CLI is unavailable."""
+    try:
+        session = get_session_info()
+        payload = invoke_rpc(
+            "GetAvailableModels",
+            {},
+            session=session,
+            deadline=time.monotonic() + max(1.0, timeout_seconds),
+        )
+        root = payload.get("response", payload) if isinstance(payload, dict) else {}
+        models = root.get("models", {}) if isinstance(root, dict) else {}
+        if not isinstance(models, dict):
+            return []
+        return [
+            {
+                "id": str(model_id),
+                "label": str(
+                    item.get("label") or item.get("displayName") or model_id
+                )
+                if isinstance(item, dict)
+                else str(model_id),
+            }
+            for model_id, item in models.items()
+            if str(model_id).strip()
+        ]
+    except Exception:
+        return []
+
+
+def prioritize_live_rpc_catalog(models: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Put the newest Gemini generation first for live RPC fallback."""
+    return sorted(models, key=lambda item: parse_gemini_model_rank(item), reverse=True)
+
+
 def invalidate_model_catalog_cache() -> None:
     global _CATALOG_CACHE
     _CATALOG_CACHE = {"executable": "", "version": "", "key": "", "timestamp": 0.0, "models": []}
 
 
-def parse_gemini_model_rank(model_dict: dict[str, str], lane_id: str = "") -> tuple[int, float, int]:
+def lookup_rpc_model_enum(model_id: str, timeout_seconds: float = 5.0) -> str:
+    """Resolve a public catalog id through the live planner model registry."""
+    try:
+        session = get_session_info()
+        payload = invoke_rpc(
+            "GetAvailableModels",
+            {},
+            session=session,
+            deadline=time.monotonic() + max(1.0, timeout_seconds),
+        )
+        root = payload.get("response", payload) if isinstance(payload, dict) else {}
+        models = root.get("models", {}) if isinstance(root, dict) else {}
+        item = models.get(model_id) if isinstance(models, dict) else None
+        enum = item.get("model", "") if isinstance(item, dict) else ""
+        return enum if isinstance(enum, str) and re.match(r"^MODEL_PLACEHOLDER_M\d+$", enum) else ""
+    except Exception:
+        return ""
+
+
+def parse_gemini_version(model_id: str) -> tuple[int, ...]:
+    """Return a numeric version tuple so 3.10 correctly sorts after 3.9."""
+    match = re.search(r"gemini-(\d+(?:\.\d+)*)", model_id.lower())
+    return tuple(int(part) for part in match.group(1).split(".")) if match else ()
+
+
+def parse_gemini_model_rank(
+    model_dict: dict[str, str], lane_id: str = ""
+) -> tuple[tuple[int, ...], int, int]:
     model_id = model_dict.get("id", "").lower()
     is_pro = 1 if "pro" in model_id else 0
-
-    match = re.search(r"gemini-(\d+(?:\.\d+)?)", model_id)
-    version = float(match.group(1)) if match else 0.0
+    version = parse_gemini_version(model_id)
 
     is_worker = lane_id.lower() in {"worker", "subagent"} or "worker" in lane_id.lower()
 
@@ -1472,7 +1536,7 @@ def parse_gemini_model_rank(model_dict: dict[str, str], lane_id: str = "") -> tu
     else:
         tier_score = 2
 
-    return (is_pro, version, tier_score)
+    return (version, is_pro, tier_score)
 
 
 def filter_and_rank_catalog_models(models: list[dict[str, str]], lane_id: str = "") -> list[dict[str, str]]:
@@ -1489,6 +1553,8 @@ def filter_and_rank_catalog_models(models: list[dict[str, str]], lane_id: str = 
     if not candidates:
         return []
 
+    # Catalog order is not a contract. Rank numerically so an unordered live
+    # catalog still selects 3.10 ahead of 3.9 and all older generations.
     candidates.sort(key=lambda m: parse_gemini_model_rank(m, lane_id), reverse=True)
     return candidates
 
@@ -1510,13 +1576,19 @@ def resolve_model_policy(
             matched_id = recent.model_id if recent.model_enum == explicit_model else explicit_model
             return ModelPolicyResult(matched_id, "explicit", f"explicit model enum {explicit_model} requested", explicit_model)
         enum = recent.model_enum if recent.model_id == explicit_model and recent.model_enum else KNOWN_MODEL_ENUMS.get(explicit_model, "")
+        if not enum:
+            enum = lookup_rpc_model_enum(explicit_model)
         return ModelPolicyResult(explicit_model, "explicit", f"explicit --model {explicit_model} requested", enum)
 
     if env_model:
         enum = recent.model_enum if recent.model_id == env_model and recent.model_enum else KNOWN_MODEL_ENUMS.get(env_model, "")
+        if not enum:
+            enum = lookup_rpc_model_enum(env_model)
         return ModelPolicyResult(env_model, "environment", f"ANTIGRAVITY_MODEL environment variable {env_model} set", enum)
 
     catalog_models = fetch_model_catalog(executable, force_refresh=force_refresh_catalog)
+    if not catalog_models:
+        catalog_models = prioritize_live_rpc_catalog(fetch_rpc_model_catalog())
     ranked_candidates = filter_and_rank_catalog_models(catalog_models, lane_id=lane_id)
     if ranked_candidates:
         best = ranked_candidates[0]["id"]
@@ -1525,16 +1597,17 @@ def resolve_model_policy(
             proven_enum = KNOWN_MODEL_ENUMS[best]
         elif recent.model_id == best and recent.model_enum:
             proven_enum = recent.model_enum
+        if not proven_enum:
+            proven_enum = lookup_rpc_model_enum(best)
 
         if for_rpc:
             if proven_enum:
                 return ModelPolicyResult(best, "catalog", f"catalog selected {best} for {lane_id or 'main'} lane", proven_enum)
-            default_enum = KNOWN_MODEL_ENUMS.get(DEFAULT_AGY_MODEL, "MODEL_PLACEHOLDER_M71")
             return ModelPolicyResult(
-                DEFAULT_AGY_MODEL,
-                "default",
-                f"RPC compatibility fallback to default {DEFAULT_AGY_MODEL} because catalog model {best} has no proven RPC enum",
-                default_enum,
+                best,
+                "catalog",
+                f"catalog selected {best} using its public model id because no verified RPC enum is known",
+                "",
             )
         else:
             return ModelPolicyResult(best, "catalog", f"catalog selected {best} for {lane_id or 'main'} lane", proven_enum)
@@ -1542,7 +1615,7 @@ def resolve_model_policy(
     if recent.model_id:
         return ModelPolicyResult(recent.model_id, "recent_conversation", f"recent conversation selection {recent.model_id}", recent.model_enum)
 
-    default_enum = KNOWN_MODEL_ENUMS.get(DEFAULT_AGY_MODEL, "MODEL_PLACEHOLDER_M71")
+    default_enum = KNOWN_MODEL_ENUMS.get(DEFAULT_AGY_MODEL, "MODEL_PLACEHOLDER_M318")
     return ModelPolicyResult(DEFAULT_AGY_MODEL, "default", f"DEFAULT_AGY_MODEL fallback {DEFAULT_AGY_MODEL}", default_enum)
 
 
@@ -1758,24 +1831,12 @@ def find_recent_model_selection(
 
 
 def resolve_model_selection(model: str = "", conversation_directory: str = "") -> ModelSelection:
-    env_model = os.environ.get("ANTIGRAVITY_MODEL", "")
-    explicit_model = model.strip() or env_model.strip()
-    recent = find_recent_model_selection(conversation_directory)
-
-    if explicit_model:
-        if re.match(r"^MODEL_PLACEHOLDER_M\d+$", explicit_model):
-            return ModelSelection(recent.model_id if recent.model_enum == explicit_model else explicit_model, explicit_model)
-        if recent.model_id == explicit_model and recent.model_enum:
-            return recent
-        return ModelSelection(explicit_model, KNOWN_MODEL_ENUMS.get(explicit_model, ""))
-
-    if recent.model_id:
-        return recent
-
-    raise RuntimeError(
-        "Antigravity model is required. Pass --model, set ANTIGRAVITY_MODEL, "
-        "or ensure Antigravity has a recent successful local conversation with a real model id."
+    policy = resolve_model_policy(
+        model=model,
+        conversation_directory=conversation_directory,
+        for_rpc=True,
     )
+    return ModelSelection(policy.model_id, policy.model_enum)
 
 
 def convert_to_file_uri(path_value: str) -> str:

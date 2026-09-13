@@ -19,7 +19,11 @@ Prefer these surfaces for normal work:
 - CLI: `scripts/antigravity_bridge_v2.py`
 - Installer: `scripts/install_v2.py` or `scripts/install-v2.ps1`
 
-The older `scripts/antigravity_bridge.py`, `mcp/antigravity_bridge_server.py`, `scripts/install.py`, and PowerShell RPC helpers remain a **compatibility transport / diagnostic layer**. Do not describe the repository as fully Rust yet.
+The older `scripts/antigravity_bridge.py`, `mcp/antigravity_bridge_server.py`, `scripts/install.py`, and PowerShell RPC helpers remain a **compatibility transport / diagnostic layer**. The packaged `legacy-mcp` variant keeps these entry points available for older hosts. Do not describe the repository as fully Rust yet.
+
+## Platform Scope
+
+Windows and macOS are supported by the bundled discovery and installation flows. Linux/WSL discovery is supported through the documented Antigravity log locations, but UNC and WSL virtual workspace paths still require explicit verification.
 
 ## Architecture
 

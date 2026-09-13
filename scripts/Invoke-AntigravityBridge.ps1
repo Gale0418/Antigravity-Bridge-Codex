@@ -63,10 +63,24 @@ function Resolve-AgyExecutable {
 }
 
 function Resolve-AgyModel {
-    param([string]$RequestedModel)
+    param([string]$RequestedModel,[string]$AgyPath='')
     if (-not [string]::IsNullOrWhiteSpace($RequestedModel)) { return $RequestedModel.Trim() }
     if (-not [string]::IsNullOrWhiteSpace($env:ANTIGRAVITY_MODEL)) { return $env:ANTIGRAVITY_MODEL.Trim() }
-    return 'gemini-3.6-flash-high'
+    try {
+        $agy = Resolve-AgyExecutable -Path $AgyPath
+        $catalog = ((& $agy --output-format json models 2>$null | Out-String) | ConvertFrom-Json -ErrorAction Stop)
+        $models = @($catalog.command.data.models |
+            Where-Object { ([string]$_.id) -match '(?i)^gemini-' -and ([string]$_.id) -notmatch '(?i)^gemini-3\.1-pro' } |
+            Sort-Object {
+                $match = [regex]::Match([string]$_.id, '(?i)^gemini-(?<major>\d+)(?:\.(?<minor>\d+))?')
+                $major = if ($match.Success) { [int]$match.Groups['major'].Value } else { 0 }
+                $minor = if ($match.Success -and $match.Groups['minor'].Success) { [int]$match.Groups['minor'].Value } else { 0 }
+                $tier = if (([string]$_.id) -match '(?i)high') { 3 } elseif (([string]$_.id) -match '(?i)medium') { 2 } elseif (([string]$_.id) -match '(?i)low') { 1 } else { 2 }
+                return ('{0:D8}.{1:D8}.{2}' -f $major, $minor, $tier)
+            } -Descending)
+        if ($models.Count -gt 0) { return [string]$models[0].id }
+    } catch { }
+    return 'gemini-3.8-flash-high'
 }
 
 function ConvertFrom-AgyJson {
@@ -343,7 +357,7 @@ if ($Transport -in @('auto', 'rpc')) {
     }
 }
 
-$receipt = Invoke-AgyPrompt -Prompt $prompt -ConversationId $(if ($Transport -eq 'agy' -and $Action -eq 'send') { if ($ConversationId) { $ConversationId } else { $CascadeId } } else { '' }) -Model (Resolve-AgyModel -RequestedModel $Model) -Executable (Resolve-AgyExecutable -Path $AgyPath) -DeadlineSeconds ([math]::Max(1, [math]::Floor(($deadlineUtc - [datetime]::UtcNow).TotalSeconds))) -WorkspacePath $WorkspacePath -ActionName $Action -Project $project
+$receipt = Invoke-AgyPrompt -Prompt $prompt -ConversationId $(if ($Transport -eq 'agy' -and $Action -eq 'send') { if ($ConversationId) { $ConversationId } else { $CascadeId } } else { '' }) -Model (Resolve-AgyModel -RequestedModel $Model -AgyPath $AgyPath) -Executable (Resolve-AgyExecutable -Path $AgyPath) -DeadlineSeconds ([math]::Max(1, [math]::Floor(($deadlineUtc - [datetime]::UtcNow).TotalSeconds))) -WorkspacePath $WorkspacePath -ActionName $Action -Project $project
 $receipt | Add-Member -NotePropertyName requestId -NotePropertyValue $RequestId -Force; $receipt | Add-Member -NotePropertyName missionId -NotePropertyValue $MissionId -Force; $receipt | Add-Member -NotePropertyName laneId -NotePropertyValue $LaneId -Force
 if ($rpcAttempt) { $receipt | Add-Member -NotePropertyName fallbackUsed -NotePropertyValue $true -Force; $receipt | Add-Member -NotePropertyName attemptedTransports -NotePropertyValue @('rpc', 'agy') -Force; $receipt | Add-Member -NotePropertyName rpcCascadeId -NotePropertyValue $rpcAttempt.cascadeId -Force; $receipt | Add-Member -NotePropertyName rpcFailure -NotePropertyValue $rpcAttempt.failure -Force; $receipt | Add-Member -NotePropertyName fallbackContinuation -NotePropertyValue $(if ($Action -eq 'send') { 'new_conversation' } else { 'native_agy' }) -Force }
 Add-AgyTranscript -Receipt $receipt -Prompt $prompt -WorkspacePath $WorkspacePath -TranscriptDirectory $TranscriptDirectory -Disabled:$NoTranscript

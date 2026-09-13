@@ -4,6 +4,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $pluginManifestPath = Join-Path $repoRoot '.codex-plugin/plugin.json'
 $pythonInstallerPath = Join-Path $repoRoot 'scripts/install.py'
 $powershellInstallerPath = Join-Path $repoRoot 'scripts/install.ps1'
+$v2PowerShellInstallerPath = Join-Path $repoRoot 'scripts/install-v2.ps1'
 $packagingDocPath = Join-Path $repoRoot 'references/skill-packaging.md'
 $mcpManifestPath = Join-Path $repoRoot '.mcp.json'
 $mcpServerPath = Join-Path $repoRoot 'mcp/antigravity_bridge_server.py'
@@ -18,6 +19,9 @@ if (-not (Test-Path -LiteralPath $pythonInstallerPath)) {
 }
 if (-not (Test-Path -LiteralPath $powershellInstallerPath)) {
     throw "Missing PowerShell installer helper: $powershellInstallerPath"
+}
+if (-not (Test-Path -LiteralPath $v2PowerShellInstallerPath)) {
+    throw "Missing v2 PowerShell installer helper: $v2PowerShellInstallerPath"
 }
 if (-not (Test-Path -LiteralPath $mcpManifestPath)) {
     throw "Missing MCP manifest: $mcpManifestPath"
@@ -133,6 +137,10 @@ if ($pythonInstallerText -notmatch 'cwd.*resolve') {
 }
 
 $powershellInstallerText = Get-Content -LiteralPath $powershellInstallerPath -Raw
+$v2PowerShellInstallerText = Get-Content -LiteralPath $v2PowerShellInstallerPath -Raw
+if ($v2PowerShellInstallerText -notmatch 'WindowsApps\\python') {
+    throw 'The v2 PowerShell installer should skip Windows Store Python aliases'
+}
 if ($powershellInstallerText -notmatch "'mcp'") {
     throw 'PowerShell installer should copy the mcp directory'
 }

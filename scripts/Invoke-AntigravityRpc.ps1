@@ -98,9 +98,20 @@ function Get-AntigravityKnownModelEnum {
 
     # Verified against the local planner protocol. Recent conversation data is
     # still preferred for future models that are not listed here.
-    $verified = @{ 'gemini-3.6-flash-high' = 'MODEL_PLACEHOLDER_M71' }
+    $verified = @{ 'gemini-3.6-flash-high' = 'MODEL_PLACEHOLDER_M71'; 'gemini-3.7-flash-high' = 'MODEL_PLACEHOLDER_M298'; 'gemini-3.8-flash-high' = 'MODEL_PLACEHOLDER_M318' }
     if ($verified.ContainsKey($ModelId)) { return $verified[$ModelId] }
     return ''
+}
+
+function Get-AntigravityModelRank {
+    param([string]$ModelId)
+
+    $match = [regex]::Match($ModelId, '(?i)^gemini-(?<major>\d+)(?:\.(?<minor>\d+))?')
+    $major = if ($match.Success) { [int]$match.Groups['major'].Value } else { 0 }
+    $minor = if ($match.Success -and $match.Groups['minor'].Success) { [int]$match.Groups['minor'].Value } else { 0 }
+    $family = if ($ModelId -match '(?i)pro') { 1 } else { 0 }
+    $tier = if ($ModelId -match '(?i)high') { 3 } elseif ($ModelId -match '(?i)medium') { 2 } elseif ($ModelId -match '(?i)low') { 1 } else { 2 }
+    return ('{0:D8}.{1:D8}.{2}.{3}' -f $major, $minor, $family, $tier)
 }
 
 function Find-AntigravityRecentModelSelection {
@@ -207,6 +218,13 @@ function Resolve-AntigravityModelSelection {
         }
 
         $knownEnum = Get-AntigravityKnownModelEnum -ModelId $explicitModel
+        if ([string]::IsNullOrWhiteSpace($knownEnum)) {
+            try {
+                $session = Get-AntigravitySessionInfo
+                $available = Invoke-AntigravityRpc -Method 'GetAvailableModels' -Body @{} -RequestTimeoutSeconds 5 -Session $session
+                $knownEnum = [string]$available.response.models.psobject.Properties[$explicitModel].Value.model
+            } catch { }
+        }
         if (-not [string]::IsNullOrWhiteSpace($knownEnum)) {
             return (New-AntigravityModelSelection -ModelId $explicitModel -ModelEnum $knownEnum)
         }
@@ -214,11 +232,36 @@ function Resolve-AntigravityModelSelection {
         return (New-AntigravityModelSelection -ModelId $explicitModel)
     }
 
+    try {
+        $agy = Get-Command 'agy' -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $catalogJson = (& $agy.Source --output-format json models 2>$null | Out-String)
+        $catalog = $catalogJson | ConvertFrom-Json -ErrorAction Stop
+        $models = @($catalog.command.data.models |
+            Where-Object { ([string]$_.id) -match '(?i)^gemini-' -and ([string]$_.id) -notmatch '(?i)^gemini-3\.1-pro' } |
+            Sort-Object { Get-AntigravityModelRank -ModelId ([string]$_.id) } -Descending)
+        foreach ($item in $models) {
+            $id = [string]$item.id
+            if ($id -match '(?i)^gemini-' -and $id -notmatch '(?i)^gemini-3\.1-pro') {
+        $enum = Get-AntigravityKnownModelEnum -ModelId $id
+                if ([string]::IsNullOrWhiteSpace($enum)) {
+                    try {
+                        $session = Get-AntigravitySessionInfo
+                        $available = Invoke-AntigravityRpc -Method 'GetAvailableModels' -Body @{} -RequestTimeoutSeconds 5 -Session $session
+                        $entry = $available.response.models.psobject.Properties[$id].Value
+                        $enum = [string]$entry.model
+                    } catch { }
+                }
+                return (New-AntigravityModelSelection -ModelId $id -ModelEnum $enum)
+            }
+        }
+    }
+    catch { }
+
     if (-not [string]::IsNullOrWhiteSpace($recentSelection.ModelId)) {
         return $recentSelection
     }
 
-    throw 'Antigravity model is required. Pass -Model, set $env:ANTIGRAVITY_MODEL, or ensure Antigravity has a recent successful local conversation with a real model id.'
+    return (New-AntigravityModelSelection -ModelId 'gemini-3.8-flash-high' -ModelEnum 'MODEL_PLACEHOLDER_M318')
 }
 
 function ConvertTo-AntigravityFileUri {

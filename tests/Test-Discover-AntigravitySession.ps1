@@ -83,7 +83,8 @@ Set-Content -LiteralPath (Join-Path $snapshotDir 'main.log') -Value $mainLog -En
 Set-Content -LiteralPath (Join-Path $snapshotDir 'ls-main.log') -Value $languageLog -Encoding utf8
 
 $fallbackSession = Get-AntigravitySessionInfo -Platform macOS -HomeDirectory $fallbackRoot
-if ($fallbackSession.MainLogPath -notmatch 'main\.log$') {
+$expectedFallbackMainLog = Join-Path $snapshotDir 'main.log'
+if ($fallbackSession.MainLogPath -ne $expectedFallbackMainLog) {
     throw "Expected fallback main log to come from snapshot directory, got '$($fallbackSession.MainLogPath)'"
 }
 if ($fallbackSession.LanguageServerLogPath -notmatch 'ls-main\.log$') {

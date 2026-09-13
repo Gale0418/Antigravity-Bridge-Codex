@@ -265,6 +265,14 @@ class AntigravityBridgePythonTests(unittest.TestCase):
         with patch.object(installer.subprocess, "run", side_effect=OSError("missing executable")):
             installer.run_native_best_effort(Path("codex"), "plugin", "remove", "legacy")
 
+    def test_best_effort_path_cleanup_does_not_mask_an_existing_error(self):
+        installer = load_installer_module()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "locked-cleanup"
+            path.mkdir()
+            with patch.object(installer.shutil, "rmtree", side_effect=PermissionError("locked")):
+                installer.remove_path_best_effort(path)
+
     def test_installer_rejects_missing_required_items(self):
         installer = load_installer_module()
         source = fresh_test_dir("installer-missing-source")
@@ -308,6 +316,28 @@ class AntigravityBridgePythonTests(unittest.TestCase):
 
         self.assertEqual((destination / "previous.txt").read_text(encoding="utf-8"), "keep")
         self.assertFalse((destination / "first.txt").exists())
+
+    def test_transactional_sync_hot_swaps_items_when_plugin_root_is_locked(self):
+        installer = load_installer_module()
+        root = fresh_test_dir("installer-locked-root")
+        source = root / "source"
+        destination = root / "installed"
+        (source / "payload").mkdir(parents=True)
+        (destination / "payload").mkdir(parents=True)
+        (source / "payload" / "new.txt").write_text("new", encoding="utf-8")
+        (destination / "payload" / "old.txt").write_text("old", encoding="utf-8")
+        original_replace = Path.replace
+
+        def reject_root_replace(path, target):
+            if path == destination:
+                raise PermissionError("plugin root is in use")
+            return original_replace(path, target)
+
+        with patch.object(Path, "replace", new=reject_root_replace):
+            installer.sync_items_transactional(source, destination, ("payload",))
+
+        self.assertEqual((destination / "payload" / "new.txt").read_text(encoding="utf-8"), "new")
+        self.assertFalse((destination / "payload" / "old.txt").exists())
 
     def test_installer_copies_skill_and_plugin_payload_to_isolated_codex_home(self):
         installer = load_installer_module()
@@ -1275,11 +1305,33 @@ class AntigravityModelPolicyTests(unittest.TestCase):
 
         # 4. Default fallback when catalog empty and recent empty
         with patch.object(bridge, "fetch_model_catalog", return_value=[]), patch.object(
-            bridge, "find_recent_model_selection", return_value=bridge.ModelSelection()
-        ):
+            bridge, "fetch_rpc_model_catalog", return_value=[]
+        ), patch.object(bridge, "find_recent_model_selection", return_value=bridge.ModelSelection()):
             p4 = bridge.resolve_model_policy(model="", lane_id="main", for_rpc=False)
             self.assertEqual(p4.model_id, bridge.DEFAULT_AGY_MODEL)
             self.assertEqual(p4.source, "default")
+
+    def test_live_rpc_catalog_prefers_latest_flash_generation(self):
+        live_models = {
+            "gemini-2.5-flash": {"model": "MODEL_GOOGLE_GEMINI_2_5_FLASH"},
+            "gemini-3.7-flash-high": {"model": "MODEL_PLACEHOLDER_M298"},
+            "gemini-3.8-flash-high": {"model": "MODEL_PLACEHOLDER_M318"},
+        }
+        with patch.object(bridge, "get_session_info", return_value=object()), patch.object(
+            bridge, "invoke_rpc", return_value={"response": {"models": live_models}}
+        ):
+            models = bridge.fetch_rpc_model_catalog()
+        self.assertEqual(models[0]["id"], "gemini-2.5-flash")
+
+        with patch.object(bridge, "fetch_model_catalog", return_value=[]), patch.object(
+            bridge, "fetch_rpc_model_catalog", return_value=models
+        ), patch.object(bridge, "find_recent_model_selection", return_value=bridge.ModelSelection()), patch.object(
+            bridge, "lookup_rpc_model_enum", return_value="MODEL_PLACEHOLDER_M318"
+        ):
+            policy = bridge.resolve_model_policy(model="", lane_id="main", for_rpc=True)
+        self.assertEqual(policy.model_id, "gemini-3.8-flash-high")
+        self.assertEqual(policy.source, "catalog")
+        self.assertEqual(policy.model_enum, "MODEL_PLACEHOLDER_M318")
 
     def test_model_policy_gemini_filtering_exclusion_ranking(self):
         catalog = [
@@ -1295,7 +1347,7 @@ class AntigravityModelPolicyTests(unittest.TestCase):
         self.assertNotIn("gemini-3.1-pro-preview", ids)
         self.assertEqual(ids[0], "gemini-3.6-pro")
 
-        # Flash ranking for main lane: high > medium > low
+        # Main lane prefers the highest tier within the newest generation.
         flash_models = [
             {"id": "gemini-3.6-flash-low", "label": "Flash Low"},
             {"id": "gemini-3.6-flash-medium", "label": "Flash Medium"},
@@ -1303,6 +1355,20 @@ class AntigravityModelPolicyTests(unittest.TestCase):
         ]
         main_flash = bridge.filter_and_rank_catalog_models(flash_models, lane_id="main")
         self.assertEqual(main_flash[0]["id"], "gemini-3.6-flash-high")
+
+        future_catalog = [
+            {"id": "gemini-3.8-flash-high", "label": "Gemini 3.8 Flash (High)"},
+            {"id": "gemini-3.7-flash-high", "label": "Gemini 3.7 Flash (High)"},
+        ]
+        self.assertEqual(bridge.filter_and_rank_catalog_models(future_catalog, lane_id="main")[0]["id"], "gemini-3.8-flash-high")
+
+        unordered_catalog = [
+            {"id": "gemini-3.9-flash-high", "label": "Gemini 3.9 Flash (High)"},
+            {"id": "gemini-3.8-flash-high", "label": "Gemini 3.8 Flash (High)"},
+            {"id": "gemini-3.10-flash-high", "label": "Gemini 3.10 Flash (High)"},
+        ]
+        ranked = bridge.filter_and_rank_catalog_models(unordered_catalog, lane_id="main")
+        self.assertEqual(ranked[0]["id"], "gemini-3.10-flash-high")
 
         # Flash ranking for worker lane: medium > high > low
         worker_flash = bridge.filter_and_rank_catalog_models(flash_models, lane_id="worker")
@@ -1381,9 +1447,9 @@ class AntigravityModelPolicyTests(unittest.TestCase):
             bridge, "wait_trajectory_outcome", return_value={"matched": True, "timedOut": False, "response": "ok", "failure": ""}
         ):
             rec_rpc = bridge.run_visible_rpc_prompt("hello rpc", conversation_id="", journal_path=journal_path, workspace_path=str(root))
-            self.assertEqual(rec_rpc["model"], bridge.DEFAULT_AGY_MODEL)
-            self.assertEqual(rec_rpc["model_source"], "default")
-            self.assertIn("RPC compatibility fallback", rec_rpc["model_reason"])
+            self.assertEqual(rec_rpc["model"], "gemini-2.5-pro")
+            self.assertEqual(rec_rpc["model_source"], "catalog")
+            self.assertIn("public model id", rec_rpc["model_reason"])
 
     def test_pending_request_fingerprint_stable_across_catalog_changes(self):
         bridge.invalidate_model_catalog_cache()

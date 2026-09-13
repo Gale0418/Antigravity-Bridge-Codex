@@ -61,7 +61,10 @@ def tools() -> list[dict[str, Any]]:
                     "prompt": {"type": "string"},
                     "conversation_id": {"type": "string", "default": ""},
                     "workspace_path": {"type": "string", "default": ""},
-                    "model": {"type": "string", "default": bridge.DEFAULT_AGY_MODEL},
+                    "model": {
+                        "type": "string",
+                        "description": "Optional explicit model id. Omit it to select the first eligible Gemini model from the live agy catalog.",
+                    },
                     "transport": {"type": "string", "enum": ["auto", "rpc", "agy"], "default": "auto"},
                     "timeout_seconds": {"type": "integer", "default": 90},
                     "agy_executable": {"type": "string", "default": "agy"},
@@ -171,7 +174,7 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
         receipt = bridge.run_prompt(
             prompt,
             conversation_id=str(arguments.get("conversation_id") or ""),
-            model=str(arguments.get("model") or bridge.DEFAULT_AGY_MODEL),
+            model=str(arguments.get("model") or ""),
             transport=str(arguments.get("transport") or "auto"),
             timeout_seconds=int(arguments.get("timeout_seconds", 90)),
             executable=str(arguments.get("agy_executable") or ""),

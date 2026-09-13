@@ -172,7 +172,7 @@ $results.Add((New-Result -Id 'web-access-probe' -Status $webStatus -Classificati
         httpPort = $session.HttpPort
         httpsPort = $session.HttpsPort
         processId = $session.ProcessId
-        csrfTokenHint = if ($session.CsrfToken -and $session.CsrfToken.Length -ge 6) { $session.CsrfToken.Substring($session.CsrfToken.Length - 6) } else { 'N/A' }
+        csrfTokenHint = if ($session.CsrfToken) { "length:$($session.CsrfToken.Length)" } else { 'N/A' }
     }
     results = $results
 } | ConvertTo-Json -Depth 8

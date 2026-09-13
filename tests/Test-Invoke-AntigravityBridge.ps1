@@ -10,7 +10,7 @@ if ($bridgeScriptText -notmatch "\[ValidateSet\('auto', 'agy', 'rpc'\)\]") { thr
 if ($bridgeScriptText -notmatch ('\[string\]\' + '$' + "Transport = 'auto'")) { throw 'Bridge should default conversation actions to visible-first auto' }
 if ($bridgeScriptText -notmatch "ArgumentList.Add\('--output-format'\)" -or $bridgeScriptText -notmatch "ArgumentList.Add\('json'\)") { throw 'Bridge should request JSON receipts from agy' }
 if ($bridgeScriptText -notmatch "ArgumentList.Add\('--conversation'\)") { throw 'Bridge should resume conversations with agy --conversation' }
-if ($bridgeScriptText -notmatch "return 'gemini-3.6-flash-high'") { throw 'Bridge should use the required default model' }
+if ($bridgeScriptText -notmatch "return 'gemini-3.8-flash-high'") { throw 'Bridge should use the safe current fallback model' }
 if ($bridgeScriptText -notmatch 'process.Kill\(\$true\)') { throw 'Bridge must terminate the agy process tree on timeout' }
 if ($bridgeScriptText -notmatch "transport = 'agy'" -or $bridgeScriptText -notmatch 'conversationId' -or $bridgeScriptText -notmatch 'elapsedSeconds') { throw 'Bridge should emit a structured agy receipt' }
 if ($bridgeScriptText -notmatch 'Invoke-VisibleRpcPrompt') { throw 'Bridge should include the visible RPC transport' }
@@ -108,7 +108,7 @@ try {
     if ($noTranscriptReceipt.transcriptPath -or $noTranscriptReceipt.transcriptError) {
         throw 'NoTranscript should suppress transcript output without failing the agy receipt.'
     }
-    if ($receipt.transport -ne 'agy' -or $receipt.legacy -or -not $receipt.usable -or $receipt.conversationId -ne 'test-conversation' -or $receipt.response -ne 'AGY_OK' -or $receipt.model -ne 'gemini-3.6-flash-high' -or $receipt.workspacePath -ne (Resolve-Path .).Path -or $receipt.resumeCommand -notmatch 'test-conversation') {
+    if ($receipt.transport -ne 'agy' -or $receipt.legacy -or -not $receipt.usable -or $receipt.conversationId -ne 'test-conversation' -or $receipt.response -ne 'AGY_OK' -or $receipt.model -ne 'gemini-3.8-flash-high' -or $receipt.workspacePath -ne (Resolve-Path .).Path -or $receipt.resumeCommand -notmatch 'test-conversation') {
         throw 'Expected the official agy receipt to preserve transport, conversation, response, and default model.'
     }
 } finally {

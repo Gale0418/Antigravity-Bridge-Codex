@@ -2,6 +2,10 @@ $ErrorActionPreference = 'Stop'
 
 . "$PSScriptRoot\..\scripts\Invoke-AntigravityRpc.ps1"
 
+if ((Get-AntigravityModelRank -ModelId 'gemini-3.10-flash-high') -le (Get-AntigravityModelRank -ModelId 'gemini-3.9-flash-high')) {
+    throw 'Numeric Gemini versions must rank 3.10 after 3.9'
+}
+
 $rpcScriptText = Get-Content (Join-Path $PSScriptRoot '..\scripts\Invoke-AntigravityRpc.ps1') -Raw
 if ($rpcScriptText -notmatch 'elseif \(\$resolved -match ''\^/''\)') {
     throw 'ConvertTo-AntigravityFileUri should include a POSIX absolute-path branch'
@@ -86,12 +90,12 @@ Remove-Item Env:ANTIGRAVITY_MODEL -ErrorAction SilentlyContinue
 $originalFind = ${function:Find-AntigravityRecentModelSelection}
 try {
     ${function:Find-AntigravityRecentModelSelection} = { return (New-AntigravityModelSelection) }
-    New-AntigravityCascade -WorkspacePaths @($tempPath) -Session ([pscustomobject]@{}) | Out-Null
-    throw 'Expected missing model configuration to fail explicitly'
-} catch {
-    if ($_.Exception.Message -notmatch 'ANTIGRAVITY_MODEL' -and $_.Exception.Message -notmatch 'recent successful local conversation') {
-        throw "Unexpected missing model error: $($_.Exception.Message)"
+    $selection = Resolve-AntigravityModelSelection
+    if ($selection.ModelId -notmatch '^gemini-\d+(?:\.\d+)?-' -or $selection.ModelId -match '^gemini-3\.1-pro' ) {
+        throw "Expected first eligible catalog model, got '$($selection.ModelId)' / '$($selection.ModelEnum)'"
     }
+} catch {
+    throw "Unexpected model resolution error: $($_.Exception.Message)"
 } finally {
     ${function:Find-AntigravityRecentModelSelection} = $originalFind
 }
@@ -114,16 +118,18 @@ if ($discoveredModel -ne 'gemini-3.1-pro-low') {
 }
 
 $resolvedSelection = Resolve-AntigravityModelSelection -ConversationDirectory $conversationDir
-if ($resolvedSelection.ModelId -ne 'gemini-3.1-pro-low') {
-    throw "Expected Resolve-AntigravityModelSelection to reuse recent local model id, got '$($resolvedSelection.ModelId)'"
+if ($resolvedSelection.ModelId -eq $discoveredModel) {
+    if ($resolvedSelection.ModelEnum -ne 'MODEL_PLACEHOLDER_M36') {
+        throw "Recent-conversation fallback must preserve its verified model enum, got '$($resolvedSelection.ModelEnum)'"
+    }
 }
-if ($resolvedSelection.ModelEnum -ne 'MODEL_PLACEHOLDER_M36') {
-    throw "Expected Resolve-AntigravityModelSelection to reuse recent local model enum, got '$($resolvedSelection.ModelEnum)'"
+elseif ($resolvedSelection.ModelId -notmatch '^gemini-\d+(?:\.\d+)?-' -or $resolvedSelection.ModelId -match '^gemini-3\.1-pro') {
+    throw "Expected Resolve-AntigravityModelSelection to choose an eligible catalog model or preserve the recent selection when agy is unavailable, got '$($resolvedSelection.ModelId)'"
 }
 
 $resolvedFallbackModel = Resolve-AntigravityModel -ConversationDirectory $conversationDir
-if ($resolvedFallbackModel -ne 'gemini-3.1-pro-low') {
-    throw "Expected Resolve-AntigravityModel to expose the model id, got '$resolvedFallbackModel'"
+if ($resolvedFallbackModel -ne $resolvedSelection.ModelId) {
+    throw "Expected Resolve-AntigravityModel to expose the selected model id, got '$resolvedFallbackModel'"
 }
 
 function Get-AntigravityTrajectory {

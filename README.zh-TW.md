@@ -8,7 +8,7 @@
 
 ## 0.2.x 最重要的改變
 
-以前最容易出事的是：Gemini 還在查資料、跑工具或整理大型內容，Codex 卻只看到「還沒回最終答案」，於是誤判妹妹失聯，甚至直接讓 Luna 接手同一個 workspace。
+以前最容易出事的是：Gemini 還在查資料、跑工具或整理大型內容，Codex 卻只看到「還沒回最終答案」，於是誤判 Gemini 失聯，甚至直接讓 Luna 接手同一個 workspace。
 
 現在橋樑改成 **progress-aware watchdog**：只要 trajectory、搜尋、工具事件、檔案工作或 planner response 還有實質進展，就會刷新 idle watchdog。沒有最終文字回覆，**不等於** stalled。
 

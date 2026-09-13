@@ -9,6 +9,7 @@ Packaging must reflect the real hybrid architecture:
 - `scripts/antigravity_bridge_v2.py` is the primary progress-aware orchestration front door.
 - `rust/abc-core` and `rust/abc-supervisor` contain the Rust 1.98.1 supervisor/policy layer.
 - `scripts/antigravity_bridge.py` remains the mature compatibility transport and delivery journal.
+- The packaged `legacy-mcp` variant retains the compatibility MCP server and helpers for older hosts.
 - `mcp/antigravity_bridge_server_v2.py` is the primary MCP adapter and deliberately reuses the mature MCP framing implementation.
 - `scripts/install_v2.py` and `scripts/install-v2.ps1` are the preferred installers.
 
@@ -69,6 +70,7 @@ mcp/antigravity_bridge_server_v2.py
 The v2 adapter intentionally preloads the progress-aware bridge and then reuses the compatibility MCP framing code. Removing the compatibility MCP server before the adapter is rewritten would break the primary MCP route.
 
 The compatibility installer continues to normalize the installed MCP Python interpreter and stable absolute script path because GUI-launched Codex environments may have a different PATH than interactive shells.
+It must use an absolute Python executable path when normalizing the installed command so GUI-launched environments do not depend on an inherited PATH.
 
 ## Rust contract
 

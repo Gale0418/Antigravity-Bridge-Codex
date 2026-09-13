@@ -11,8 +11,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,7 @@ _MAX_IDLE_SECONDS = 600.0
 _EWMA_ALPHA = 0.35
 _GAP_MULTIPLIER = 4.0
 _GAP_PADDING_SECONDS = 30.0
+_SUPERVISOR_READ_TIMEOUT_SECONDS = 2.0
 
 _SUPERVISOR_BY_CASCADE: dict[str, dict[str, Any]] = {}
 _ORIGINAL_RUN_PROMPT = bridge.run_prompt
@@ -34,6 +37,8 @@ class _RustSupervisor:
 
     def __init__(self, started_ms: int, metrics: dict[str, int]) -> None:
         self.process: subprocess.Popen[str] | None = None
+        self._output_queue: queue.Queue[str] | None = None
+        self._reader_thread: threading.Thread | None = None
         for candidate in _rust_supervisor_candidates():
             if not candidate.is_file():
                 continue
@@ -48,14 +53,16 @@ class _RustSupervisor:
                     errors="replace",
                 )
                 self.process = process
+                self._start_reader()
                 self._write(
                     f"start {started_ms} {metrics['steps']} {metrics['response_bytes']} "
                     f"{metrics['tool_events']} {metrics['error_bytes']}"
                 )
                 if self._read().strip() != "READY":
                     self.close()
+                    continue
                 return
-            except OSError:
+            except (OSError, BrokenPipeError, TimeoutError):
                 self.close()
         self.process = None
 
@@ -71,11 +78,11 @@ class _RustSupervisor:
                 f"observe {now_ms} {metrics['steps']} {metrics['response_bytes']} "
                 f"{metrics['tool_events']} {metrics['error_bytes']} {delivery}"
             )
-            line = self._read().strip()
-            if not line.startswith("STATE "):
+            parts = self._read().strip().split(None, 2)
+            if len(parts) < 2 or parts[0] != "STATE":
                 return ""
-            return line.split(None, 2)[1]
-        except (OSError, BrokenPipeError):
+            return parts[1]
+        except (OSError, BrokenPipeError, TimeoutError):
             self.close()
             return ""
 
@@ -85,13 +92,41 @@ class _RustSupervisor:
         self.process.stdin.write(line + "\n")
         self.process.stdin.flush()
 
-    def _read(self) -> str:
+    def _start_reader(self) -> None:
+        if self.process is None or self.process.stdout is None:
+            return
+        output_queue: queue.Queue[str] = queue.Queue()
+        stream = self.process.stdout
+
+        def read_lines() -> None:
+            try:
+                while True:
+                    line = stream.readline()
+                    output_queue.put(line)
+                    if line == "":
+                        return
+            except (OSError, ValueError):
+                output_queue.put("")
+
+        self._output_queue = output_queue
+        self._reader_thread = threading.Thread(target=read_lines, name="abc-supervisor-stdout", daemon=True)
+        self._reader_thread.start()
+
+    def _read(self, timeout_seconds: float | None = None) -> str:
         if self.process is None or self.process.stdout is None:
             return ""
-        return self.process.stdout.readline()
+        if self._output_queue is None:
+            raise TimeoutError("Rust supervisor stdout reader is unavailable")
+        try:
+            timeout = _SUPERVISOR_READ_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+            return self._output_queue.get(timeout=max(0.01, timeout))
+        except queue.Empty as exc:
+            raise TimeoutError("Rust supervisor did not respond before the read deadline") from exc
 
     def close(self) -> None:
         process, self.process = self.process, None
+        self._output_queue = None
+        self._reader_thread = None
         if process is None:
             return
         try:
@@ -105,6 +140,15 @@ class _RustSupervisor:
         except Exception:
             try:
                 process.kill()
+                process.wait(timeout=1)
+            except OSError:
+                pass
+            except Exception:
+                pass
+        for stream in (process.stdin, process.stdout):
+            try:
+                if stream:
+                    stream.close()
             except OSError:
                 pass
 

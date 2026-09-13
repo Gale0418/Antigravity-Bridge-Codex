@@ -5,14 +5,18 @@ $systemTemp = [System.IO.Path]::GetTempPath()
 $workspace = Join-Path $systemTemp 'antigravity matrix dryrun'
 New-Item -ItemType Directory -Force -Path $workspace | Out-Null
 $resolvedWorkspace = (Resolve-Path -LiteralPath $workspace).Path
-$json = & "$PSScriptRoot\..\scripts\Run-AntigravityCapabilityMatrix.ps1" -WorkspacePath $workspace -DryRun
+$matrixScript = Join-Path $PSScriptRoot '..\scripts\Run-AntigravityCapabilityMatrix.ps1'
+$json = & $matrixScript -WorkspacePath $workspace -DryRun
 $plan = $json | ConvertFrom-Json
 
 if ($plan.workspacePath -ne $resolvedWorkspace) {
     throw "Unexpected workspace path: $($plan.workspacePath)"
 }
 
-$scriptText = Get-Content "$PSScriptRoot\..\scripts\Run-AntigravityCapabilityMatrix.ps1" -Raw
+$scriptText = Get-Content -LiteralPath $matrixScript -Raw
+if ($scriptText -match 'CsrfToken\.Substring') {
+    throw 'Capability matrix reports must not expose raw CSRF token characters'
+}
 if ($scriptText -match 'MODEL_PLACEHOLDER_M36') {
     throw 'Capability matrix should not use a placeholder default model'
 }

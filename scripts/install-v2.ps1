@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $python = $null
 foreach ($candidate in @('python3', 'python', 'py')) {
     $command = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($command) {
+    if ($command -and $command.Source -notlike '*\WindowsApps\python*.exe') {
         $python = $command.Source
         break
     }
