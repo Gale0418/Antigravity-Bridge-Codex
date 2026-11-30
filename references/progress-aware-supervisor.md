@@ -20,8 +20,8 @@ A response slice may yield control back to Codex while work remains active; that
 
 Transport fallback and agent handoff are different permissions.
 
-- `NOT_SENT` + proven `STALLED`: another writer may take over.
-- `PREPARING`, `IN_PROGRESS`, `DELIVERING`, `ACCEPTED_PENDING`, `INPUT_REQUIRED`, or `DELIVERY_UNKNOWN`: read-only review/warm-standby is permitted, but same-workspace writes are fenced because the remote agent may still resume.
+- `NOT_SENT` + proven `STALLED` + no cached resumable work: another writer may take over when the receipt explicitly permits it.
+- `PREPARING`, `IN_PROGRESS`, `DELIVERING`, `ACCEPTED_PENDING`, `INPUT_REQUIRED`, `DELIVERY_UNKNOWN`, or `AGY_FALLBACK_PENDING`: read-only review/warm-standby is permitted, but same-workspace writes are fenced because the remote agent may still resume.
 - `COMPLETED`: review/follow-up writes are permitted normally.
 
 The v2 receipt exposes:
@@ -34,9 +34,9 @@ The v2 receipt exposes:
 
 ## Rust boundary
 
-`rust/abc-core` contains the deterministic progress/handoff state model. `rust/abc-supervisor` is a dependency-free Rust 1.98.1 line-protocol process. The v2 Python adapter starts at most one supervisor process per wait call and falls back to the equivalent Python watchdog if the 1.98.1 binary is not installed. Mature Antigravity private RPC and delivery-journal transport code remains in the legacy compatibility module until separately ported and regression-proven.
+`rust/abc-core` contains the deterministic progress/handoff state model. `rust/abc-supervisor` is a dependency-free Rust 1.98.1 line-protocol process. The v2 Python adapter starts at most one supervisor process per wait call. It keeps the authoritative content-aware state, including same-length response changes and progress carried across response slices; native counter-based state is exposed as `rust_telemetry_state`. Mature Antigravity private RPC and delivery-journal transport code remains in the compatibility module.
 
-This boundary avoids a risky big-bang rewrite while moving the correctness-critical orchestration decision into a small auditable Rust core.
+The response deadline bounds each polling slice independently of the 90–600 second idle watchdog. A short response budget therefore yields `ACTIVE_PENDING` without lowering the idle threshold or permitting a replacement writer.
 
 ## Trust boundary
 

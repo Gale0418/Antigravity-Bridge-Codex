@@ -26,7 +26,7 @@ Check:
 For Antigravity bridge changes specifically, confirm:
 
 - active trajectory progress does not become a false stall;
-- `DELIVERY_UNKNOWN`, `ACCEPTED_PENDING`, `INPUT_REQUIRED`, `PREPARING`, `IN_PROGRESS`, and `DELIVERING` never authorize a second same-workspace writer;
+- `DELIVERY_UNKNOWN`, `ACCEPTED_PENDING`, `INPUT_REQUIRED`, `PREPARING`, `IN_PROGRESS`, `DELIVERING`, and `AGY_FALLBACK_PENDING` never authorize a second same-workspace writer;
 - `safe_to_fallback` and `may_handoff_write` remain separate decisions;
 - managed trust remains task/workspace-scoped and preserves user-authored `AGENTS.md` text.
 

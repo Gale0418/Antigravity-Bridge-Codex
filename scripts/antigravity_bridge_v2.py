@@ -35,11 +35,13 @@ _ORIGINAL_RUN_PROMPT = bridge.run_prompt
 class _RustSupervisor:
     """One persistent Rust watchdog per wait call; never spawn per poll."""
 
-    def __init__(self, started_ms: int, metrics: dict[str, int]) -> None:
+    def __init__(self, started_ms: int, metrics: dict[str, int], deadline: float | None = None) -> None:
         self.process: subprocess.Popen[str] | None = None
         self._output_queue: queue.Queue[str] | None = None
         self._reader_thread: threading.Thread | None = None
         for candidate in _rust_supervisor_candidates():
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             if not candidate.is_file():
                 continue
             try:
@@ -58,32 +60,42 @@ class _RustSupervisor:
                     f"start {started_ms} {metrics['steps']} {metrics['response_bytes']} "
                     f"{metrics['tool_events']} {metrics['error_bytes']}"
                 )
-                if self._read().strip() != "READY":
-                    self.close()
+                read_timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+                if self._read(timeout_seconds=read_timeout).strip() != "READY":
+                    self.close(deadline=deadline)
                     continue
                 return
             except (OSError, BrokenPipeError, TimeoutError):
-                self.close()
+                self.close(deadline=deadline)
         self.process = None
 
     @property
     def available(self) -> bool:
         return self.process is not None and self.process.poll() is None
 
-    def observe(self, now_ms: int, metrics: dict[str, int], delivery: str) -> str:
+    def observe(
+        self,
+        now_ms: int,
+        metrics: dict[str, int],
+        delivery: str,
+        deadline: float | None = None,
+    ) -> str:
         if not self.available:
             return ""
         try:
+            if deadline is not None and time.monotonic() >= deadline:
+                return ""
             self._write(
                 f"observe {now_ms} {metrics['steps']} {metrics['response_bytes']} "
                 f"{metrics['tool_events']} {metrics['error_bytes']} {delivery}"
             )
-            parts = self._read().strip().split(None, 2)
+            read_timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+            parts = self._read(timeout_seconds=read_timeout).strip().split(None, 2)
             if len(parts) < 2 or parts[0] != "STATE":
                 return ""
             return parts[1]
         except (OSError, BrokenPipeError, TimeoutError):
-            self.close()
+            self.close(deadline=deadline)
             return ""
 
     def _write(self, line: str) -> None:
@@ -118,12 +130,12 @@ class _RustSupervisor:
         if self._output_queue is None:
             raise TimeoutError("Rust supervisor stdout reader is unavailable")
         try:
-            timeout = _SUPERVISOR_READ_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
-            return self._output_queue.get(timeout=max(0.01, timeout))
+            timeout = _SUPERVISOR_READ_TIMEOUT_SECONDS if timeout_seconds is None else max(0.0, timeout_seconds)
+            return self._output_queue.get(timeout=timeout)
         except queue.Empty as exc:
             raise TimeoutError("Rust supervisor did not respond before the read deadline") from exc
 
-    def close(self) -> None:
+    def close(self, deadline: float | None = None) -> None:
         process, self.process = self.process, None
         self._output_queue = None
         self._reader_thread = None
@@ -136,11 +148,12 @@ class _RustSupervisor:
         except OSError:
             pass
         try:
-            process.wait(timeout=1)
+            wait_budget = 1.0 if deadline is None else max(0.0, min(1.0, deadline - time.monotonic()))
+            process.wait(timeout=wait_budget)
         except Exception:
             try:
                 process.kill()
-                process.wait(timeout=1)
+                process.wait(timeout=0.25)
             except OSError:
                 pass
             except Exception:
@@ -162,19 +175,28 @@ def _rust_supervisor_candidates() -> list[Path]:
     return candidates
 
 
-def _trajectory_steps(trajectory: Any) -> list[dict[str, Any]]:
+def _trajectory_steps(trajectory: Any, turn_marker: str = "") -> list[dict[str, Any]]:
     if not isinstance(trajectory, dict):
         return []
     raw = trajectory.get("steps")
     if not isinstance(raw, list):
         return []
-    return [step for step in raw if isinstance(step, dict)]
+    steps = [step for step in raw if isinstance(step, dict)]
+    if not turn_marker:
+        return steps
+    for index in range(len(steps) - 1, -1, -1):
+        step = steps[index]
+        if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" and turn_marker in json.dumps(
+            step.get("userInput", {}), ensure_ascii=False
+        ):
+            return steps[index + 1 :]
+    return []
 
 
-def _meaningful_signature(trajectory: Any) -> tuple[str, dict[str, int]]:
-    steps = _trajectory_steps(trajectory)
-    response = bridge.latest_planner_response_text(trajectory)
-    errors = bridge.latest_error_text(trajectory)
+def _meaningful_signature(trajectory: Any, turn_marker: str = "") -> tuple[str, dict[str, int]]:
+    steps = _trajectory_steps(trajectory, turn_marker)
+    response = bridge.latest_planner_response_text(trajectory, turn_marker)
+    errors = bridge.latest_error_text(trajectory, turn_marker)
     tool_events = sum(
         1
         for step in steps
@@ -196,12 +218,11 @@ def _meaningful_signature(trajectory: Any) -> tuple[str, dict[str, int]]:
     return digest, payload
 
 
-def _adaptive_idle_seconds(ewma_gap: float | None, minimum: float = _MIN_IDLE_SECONDS) -> float:
-    minimum = max(1.0, min(_MIN_IDLE_SECONDS, minimum))
+def _adaptive_idle_seconds(ewma_gap: float | None) -> float:
     if ewma_gap is None:
-        return minimum
+        return _MIN_IDLE_SECONDS
     return max(
-        minimum,
+        _MIN_IDLE_SECONDS,
         min(_MAX_IDLE_SECONDS, _GAP_MULTIPLIER * ewma_gap + _GAP_PADDING_SECONDS),
     )
 
@@ -220,6 +241,7 @@ def wait_trajectory_outcome(
     poll_interval_seconds: int = 3,
     session: Any = None,
     deadline: float | None = None,
+    turn_marker: str = "",
 ) -> dict[str, Any]:
     """Wait for completion using *idle since meaningful progress*, not wall time.
 
@@ -231,9 +253,13 @@ def wait_trajectory_outcome(
     """
 
     started = time.monotonic()
-    legacy_budget = max(1.0, (deadline - started) if deadline is not None else float(timeout_seconds))
-    response_deadline = started + legacy_budget
+    if deadline is None:
+        response_deadline = started + max(1.0, float(timeout_seconds))
+    else:
+        response_deadline = deadline
     previous_supervisor = dict(_SUPERVISOR_BY_CASCADE.get(cascade_id) or {})
+    if previous_supervisor.get("turn_marker", "") != turn_marker:
+        previous_supervisor = {}
     last_progress = float(previous_supervisor.get("last_progress_monotonic", started))
     last_signature = str(previous_supervisor.get("signature") or "")
     ewma_gap_value = previous_supervisor.get("ewma_gap_seconds")
@@ -246,18 +272,68 @@ def wait_trajectory_outcome(
     compiled = re.compile(pattern)
     interval = max(0.05, min(float(poll_interval_seconds), 10.0))
     initial_metrics = {"steps": 0, "response_bytes": 0, "tool_events": 0, "error_bytes": 0}
-    rust_supervisor = _RustSupervisor(int(started * 1000), initial_metrics)
+    if response_deadline <= started:
+        _record_supervisor(
+            cascade_id,
+            state="ACTIVE_PENDING",
+            turn_marker=turn_marker,
+            signature=last_signature,
+            last_progress_monotonic=last_progress,
+            ewma_gap_seconds=ewma_gap,
+            progress_count=progress_count,
+            remote_may_resume=True,
+        )
+        return {
+            "cascadeId": cascade_id,
+            "pattern": pattern,
+            "matched": False,
+            "timedOut": True,
+            "trajectory": last_trajectory,
+            "response": last_response,
+            "failure": "",
+            "observedText": last_combined,
+            "supervisorState": "ACTIVE_PENDING",
+            "progressObserved": progress_count > 0,
+        }
+    rust_supervisor = _RustSupervisor(int(started * 1000), initial_metrics, deadline=response_deadline)
 
     try:
         while True:
             now = time.monotonic()
-            idle_threshold = _adaptive_idle_seconds(ewma_gap, legacy_budget)
-            rpc_deadline = now + min(30.0, max(1.0, idle_threshold - (now - last_progress)))
+            if now >= response_deadline:
+                _record_supervisor(
+                    cascade_id,
+                    state="ACTIVE_PENDING",
+                    turn_marker=turn_marker,
+                    signature=last_signature,
+                    last_progress_monotonic=last_progress,
+                    ewma_gap_seconds=ewma_gap,
+                    progress_count=progress_count,
+                    remote_may_resume=True,
+                )
+                return {
+                    "cascadeId": cascade_id,
+                    "pattern": pattern,
+                    "matched": False,
+                    "timedOut": True,
+                    "trajectory": last_trajectory,
+                    "response": last_response,
+                    "failure": "",
+                    "observedText": last_combined,
+                    "supervisorState": "ACTIVE_PENDING",
+                    "progressObserved": progress_count > 0,
+                }
+            idle_threshold = _adaptive_idle_seconds(ewma_gap)
+            rpc_deadline = min(
+                response_deadline,
+                now + min(30.0, max(1.0, idle_threshold - (now - last_progress))),
+            )
             last_trajectory = bridge.get_trajectory(cascade_id, session=session, deadline=rpc_deadline)
-            last_response = bridge.latest_planner_response_text(last_trajectory)
-            last_error = bridge.latest_error_text(last_trajectory)
+            now = time.monotonic()
+            last_response = bridge.latest_planner_response_text(last_trajectory, turn_marker)
+            last_error = bridge.latest_error_text(last_trajectory, turn_marker)
             last_combined = "\n".join([last_response, last_error])
-            signature, metrics = _meaningful_signature(last_trajectory)
+            signature, metrics = _meaningful_signature(last_trajectory, turn_marker)
 
             if signature != last_signature:
                 if last_signature:
@@ -272,13 +348,13 @@ def wait_trajectory_outcome(
                 idle_age = max(0.0, now - last_progress)
                 supervisor_state = "SUSPECT" if idle_age >= idle_threshold * 0.65 else "QUIET"
 
-            rust_state = rust_supervisor.observe(int(now * 1000), metrics, "IN_PROGRESS")
-            if rust_state:
-                supervisor_state = rust_state
+            rust_state = rust_supervisor.observe(int(now * 1000), metrics, "IN_PROGRESS", deadline=response_deadline)
 
             _record_supervisor(
                 cascade_id,
                 state=supervisor_state,
+                turn_marker=turn_marker,
+                rust_telemetry_state=rust_state,
                 idle_age_seconds=round(max(0.0, now - last_progress), 3),
                 idle_threshold_seconds=round(idle_threshold, 3),
                 progress_count=progress_count,
@@ -319,7 +395,7 @@ def wait_trajectory_outcome(
 
             now = time.monotonic()
             idle_age = max(0.0, now - last_progress)
-            idle_threshold = _adaptive_idle_seconds(ewma_gap, legacy_budget)
+            idle_threshold = _adaptive_idle_seconds(ewma_gap)
             if idle_age >= idle_threshold:
                 _record_supervisor(
                     cascade_id,
@@ -348,7 +424,13 @@ def wait_trajectory_outcome(
                 }
 
             adaptive_poll = interval if ewma_gap is None else max(interval, min(10.0, ewma_gap / 3.0))
-            time.sleep(min(adaptive_poll, max(0.0, idle_threshold - idle_age)))
+            time.sleep(
+                min(
+                    adaptive_poll,
+                    max(0.0, idle_threshold - idle_age),
+                    max(0.0, response_deadline - now),
+                )
+            )
 
         return {
             "cascadeId": cascade_id,
@@ -363,7 +445,7 @@ def wait_trajectory_outcome(
             "progressObserved": progress_count > 0,
         }
     finally:
-        rust_supervisor.close()
+        rust_supervisor.close(deadline=response_deadline)
 
 
 def _handoff_facts(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -377,15 +459,17 @@ def _handoff_facts(receipt: dict[str, Any]) -> dict[str, Any]:
         "IN_PROGRESS",
         "DELIVERING",
         "ACCEPTED_PENDING",
+        "AGY_FALLBACK_PENDING",
         "INPUT_REQUIRED",
         "DELIVERY_UNKNOWN",
     }
+    remote_may_resume = ambiguous or bool(supervisor.get("remote_may_resume", False))
     write_safe = bool(
         delivery == "NOT_SENT"
         and state in {"STALLED", "ERROR", "UNKNOWN"}
         and receipt.get("safe_to_fallback", False)
+        and not remote_may_resume
     )
-    remote_may_resume = ambiguous or bool(supervisor.get("remote_may_resume", False))
     return {
         "supervisor_state": state,
         "supervisor": supervisor,

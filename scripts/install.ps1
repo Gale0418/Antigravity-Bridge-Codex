@@ -237,7 +237,6 @@ function Set-InstalledMcpInterpreter {
 $sourceRoot = Split-Path -Parent $PSScriptRoot
 $codexHome = Get-CodexHome
 $codexExe = Get-CodexExecutable
-Remove-LegacyInstall -CodexHome $codexHome -CodexExe $codexExe
 
 $skillRoot = Join-Path $codexHome 'skills/antigravity-bridge-codex'
 $marketplaceRoot = Join-Path $codexHome 'local-marketplaces/antigravity-bridge-codex'
@@ -266,6 +265,7 @@ function Sync-ItemsTransactional {
     Ensure-ParentDirectory -Path (Join-Path $DestinationRoot 'placeholder')
     $stage = Join-Path $parent ('.' + (Split-Path -Leaf $DestinationRoot) + '.stage-' + [guid]::NewGuid().ToString('N'))
     $backup = Join-Path $parent ('.' + (Split-Path -Leaf $DestinationRoot) + '.backup-' + [guid]::NewGuid().ToString('N'))
+    $preserveBackup = $false
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
     try {
         foreach ($item in $Items) {
@@ -277,13 +277,22 @@ function Sync-ItemsTransactional {
         $stage = $null
     } catch {
         if (Test-Path -LiteralPath $backup) {
-            if (Test-Path -LiteralPath $DestinationRoot) { Remove-Item -LiteralPath $DestinationRoot -Recurse -Force }
-            Move-Item -LiteralPath $backup -Destination $DestinationRoot -Force
+            try {
+                if (Test-Path -LiteralPath $DestinationRoot) { Remove-Item -LiteralPath $DestinationRoot -Recurse -Force }
+                Move-Item -LiteralPath $backup -Destination $DestinationRoot -Force
+            } catch {
+                $preserveBackup = $true
+                Write-Warning "Rollback failed for $DestinationRoot; recovery backup remains at $backup. $($_.Exception.Message)"
+            }
         }
         throw
     } finally {
         if ($stage -and (Test-Path -LiteralPath $stage)) { Remove-Item -LiteralPath $stage -Recurse -Force }
-        if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
+        if ($preserveBackup) {
+            Write-Warning "Preserving recovery backup at $backup"
+        } elseif (Test-Path -LiteralPath $backup) {
+            Remove-Item -LiteralPath $backup -Recurse -Force
+        }
     }
 }
 
@@ -291,6 +300,34 @@ function Assert-RequiredItems {
     param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string[]]$Items, [Parameter(Mandatory = $true)][string]$Label)
     $missing = @($Items | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Root $_)) })
     if ($missing.Count -gt 0) { throw "Missing required $Label item(s): $($missing -join ', ')" }
+}
+
+function Assert-PluginManifestObject {
+    param([Parameter(Mandatory = $true)][string]$ManifestPath)
+    try {
+        $manifest = Get-Content -LiteralPath $ManifestPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "Unable to read plugin manifest object from ${ManifestPath}: $($_.Exception.Message)"
+    }
+    if ($null -eq $manifest -or $manifest -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "Plugin manifest must be a JSON object: $ManifestPath"
+    }
+}
+
+function Assert-McpManifestSource {
+    param([Parameter(Mandatory = $true)][string]$Root, [Parameter(Mandatory = $true)][string]$ManifestPath)
+    if (-not (Test-Path -LiteralPath $ManifestPath)) { return }
+    $manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
+    $server = $manifest.mcpServers.'antigravity-bridge-codex'
+    if (-not $server) { throw "MCP server declaration is missing from $ManifestPath" }
+    if (-not $server.args -or $server.args.Count -eq 0 -or [string]::IsNullOrWhiteSpace([string]$server.args[0])) {
+        throw "MCP server script path is missing from $ManifestPath"
+    }
+    $serverPath = [string]$server.args[0]
+    if (-not [System.IO.Path]::IsPathRooted($serverPath)) {
+        $serverPath = [System.IO.Path]::GetFullPath((Join-Path $Root $serverPath))
+    }
+    if (-not (Test-Path -LiteralPath $serverPath -PathType Leaf)) { throw "MCP server script not found: $serverPath" }
 }
 
 $skillItems = @(
@@ -303,11 +340,20 @@ $skillItems = @(
     '.mcp.json'
 )
 
+# Preflight the complete source package before deleting legacy state or writing
+# the first destination. A missing plugin manifest retains skill-only mode.
+Assert-RequiredItems -Root $sourceRoot -Items $requiredSkillItems -Label 'skill'
+$sourceMcpManifest = Join-Path $sourceRoot '.mcp.json'
+Assert-McpManifestSource -Root $sourceRoot -ManifestPath $sourceMcpManifest
+if (Test-Path -LiteralPath $repoPluginManifestPath) {
+    Assert-RequiredItems -Root $sourceRoot -Items @('.codex-plugin', 'SKILL.md', 'scripts', 'mcp') -Label 'plugin'
+    Assert-PluginManifestObject -ManifestPath $repoPluginManifestPath
+}
+
 if (-not (Test-Path -LiteralPath $skillRoot)) {
     New-Item -ItemType Directory -Path $skillRoot -Force | Out-Null
 }
 
-Assert-RequiredItems -Root $sourceRoot -Items $requiredSkillItems -Label 'skill'
 Write-Host "Installing personal skill from $sourceRoot to $skillRoot"
 Sync-ItemsTransactional -SourceRoot $sourceRoot -DestinationRoot $skillRoot -Items $skillItems
 Set-InstalledMcpInterpreter -ManifestPath (Join-Path $skillRoot '.mcp.json')
@@ -318,7 +364,6 @@ if (-not (Test-Path -LiteralPath $repoPluginManifestPath)) {
     return
 }
 
-Assert-RequiredItems -Root $sourceRoot -Items @('.codex-plugin', 'SKILL.md', 'scripts', 'mcp') -Label 'plugin'
 Write-Host "Syncing local plugin package to $pluginRoot"
 New-Item -ItemType Directory -Path $pluginRoot -Force | Out-Null
 
@@ -326,7 +371,7 @@ Sync-ItemsTransactional -SourceRoot $sourceRoot -DestinationRoot $pluginRoot -It
 Set-InstalledMcpInterpreter -ManifestPath (Join-Path $pluginRoot '.mcp.json')
 
 $pluginManifest = Get-Content -LiteralPath $installedPluginManifestPath -Raw | ConvertFrom-Json
-$pluginManifest.version = '0.1.0+codex.' + (Get-Date -Format 'yyyyMMddHHmmss')
+$pluginManifest | Add-Member -NotePropertyName version -NotePropertyValue ('0.1.0+codex.' + (Get-Date -Format 'yyyyMMddHHmmss')) -Force
 Ensure-ParentDirectory -Path $installedPluginManifestPath
 $pluginManifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $installedPluginManifestPath -Encoding utf8
 
@@ -362,5 +407,6 @@ Invoke-NativeOrThrow -FilePath $codexExe -Arguments @('plugin', 'marketplace', '
 Write-Host 'Installing or refreshing local plugin antigravity-bridge-codex@antigravity-bridge-codex-local'
 Invoke-NativeOrThrow -FilePath $codexExe -Arguments @('plugin', 'add', 'antigravity-bridge-codex@antigravity-bridge-codex-local')
 Register-StableMcpServer -CodexExe $codexExe -PluginRoot $pluginRoot
+Remove-LegacyInstall -CodexHome $codexHome -CodexExe $codexExe
 
 Write-Host 'Install completed.'

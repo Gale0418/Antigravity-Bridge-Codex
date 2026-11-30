@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -382,6 +383,98 @@ class AntigravityBridgePythonTests(unittest.TestCase):
         self.assertEqual(session["http_port"], 54590)
         self.assertEqual(session["process_id"], 9568)
 
+    def test_discovery_prefers_live_process_token_after_log_rotation(self):
+        home = fresh_test_dir("live-session-token")
+        self._write_fake_antigravity_logs(home)
+        current_token = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        with patch.object(bridge, "live_process_csrf_token", return_value=current_token):
+            session = bridge.get_session_info(platform_name="macOS", home_directory=home)
+        self.assertEqual(session.csrf_token, current_token)
+
+    def test_discovery_recovers_when_new_log_omits_token(self):
+        home = fresh_test_dir("missing-log-token")
+        self._write_fake_antigravity_logs(home)
+        main_log = home / "Library" / "Logs" / "Antigravity" / "main.log"
+        main_log.write_text("Local: https://127.0.0.1:54589/\n", encoding="utf-8")
+        current_token = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        with patch.object(bridge, "live_process_csrf_token", return_value=current_token):
+            session = bridge.get_session_info(platform_name="macOS", home_directory=home)
+        self.assertEqual(session.csrf_token, current_token)
+
+    def test_live_process_token_rejects_unrelated_process(self):
+        fake = MagicMock(returncode=0, stdout="python --csrf_token aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        with patch.object(bridge.subprocess, "run", return_value=fake):
+            self.assertEqual(bridge.live_process_csrf_token(123, "macOS"), "")
+
+    def test_windows_live_token_uses_exact_pid_and_quoted_executable(self):
+        token = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        command = f'"C:\\Program Files\\Antigravity\\language_server.exe" --standalone --override_ide_name antigravity --csrf_token {token}'
+        fake = MagicMock(returncode=0, stdout=command)
+        with patch.object(bridge.shutil, "which", return_value=r"C:\Tools\pwsh.exe"), patch.object(
+            bridge.subprocess, "run", return_value=fake
+        ) as run:
+            self.assertEqual(bridge.live_process_csrf_token(123, "Windows"), token)
+        query = run.call_args.args[0]
+        self.assertEqual(query[0], r"C:\Tools\pwsh.exe")
+        self.assertIn("ProcessId = 123", query[-1])
+        self.assertIn("-NonInteractive", query)
+        self.assertEqual(run.call_args.kwargs["timeout"], 8)
+
+    def test_windows_live_token_rejects_unrelated_or_malformed_commands(self):
+        token = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        commands = [
+            f'python.exe --standalone --override_ide_name antigravity --csrf_token {token} C:\\language_server.exe',
+            f'language_server.exe --standalone --override_ide_name other --csrf_token {token}',
+            f'language_server.exe --standalone-other --override_ide_name antigravity --csrf_token {token}',
+            f'language_server.exe --standalone --override_ide_name antigravity-other --csrf_token {token}',
+            f'language_server.exe --standalone --override_ide_name antigravity --csrf_token {token}extra',
+            f'language_server.exe --standalone --override_ide_name antigravity --csrf_token {token} --csrf_token {token}',
+            'language_server.exe --standalone --override_ide_name antigravity --csrf_token ------------------------------------',
+            '',
+        ]
+        for command in commands:
+            with self.subTest(command=command), patch.object(
+                bridge.subprocess, "run", return_value=MagicMock(returncode=0, stdout=command)
+            ):
+                self.assertEqual(bridge.live_process_csrf_token(123, "Windows"), "")
+
+    def test_live_token_query_failure_falls_back_without_exposing_credentials(self):
+        for failure in [OSError("denied"), subprocess.TimeoutExpired("query", 3)]:
+            with self.subTest(failure=type(failure).__name__), patch.object(
+                bridge.subprocess, "run", side_effect=failure
+            ):
+                self.assertEqual(bridge.live_process_csrf_token(123, "Windows"), "")
+        with patch.object(bridge.subprocess, "run", return_value=MagicMock(returncode=1, stdout="secret")):
+            self.assertEqual(bridge.live_process_csrf_token(123, "Windows"), "")
+
+    def test_windows_live_token_can_use_system_powershell_without_path(self):
+        with patch.object(bridge.shutil, "which", return_value=None), patch.dict(
+            os.environ, {"SystemRoot": r"C:\Windows"}
+        ), patch.object(bridge.subprocess, "run", return_value=MagicMock(returncode=0, stdout="")) as run:
+            self.assertEqual(bridge.live_process_csrf_token(123, "Windows"), "")
+        self.assertEqual(run.call_args.args[0][0], r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        with patch.object(bridge.subprocess, "run") as run:
+            self.assertEqual(bridge.live_process_csrf_token(0, "Windows"), "")
+            run.assert_not_called()
+
+    def test_windows_discovery_prefers_rotated_live_token_and_retains_log_fallback(self):
+        root = fresh_test_dir("windows-live-session-token")
+        logs = root / "Antigravity" / "logs"
+        logs.mkdir(parents=True)
+        old_token = "11111111-2222-3333-4444-555555555555"
+        current_token = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        (logs / "main.log").write_text(f"--csrf_token {old_token}\nLocal: https://127.0.0.1:54589/\n", encoding="utf-8")
+        (logs / "language_server.log").write_text(
+            "process with pid 123\nport at 54589 for HTTPS\nport at 54590 for HTTP\n", encoding="utf-8"
+        )
+        for live_token, expected in [(current_token, current_token), ("", old_token)]:
+            with self.subTest(live=bool(live_token)), patch.object(
+                bridge, "live_process_csrf_token", return_value=live_token
+            ) as live:
+                session = bridge.get_session_info(platform_name="Windows", appdata_directory=root)
+            self.assertEqual(session.csrf_token, expected)
+            live.assert_called_once_with(123, "Windows")
+
     def test_default_mac_log_candidates_include_live_and_snapshot_paths(self):
         home = fresh_test_dir("mac-log-candidates")
         snapshot = home / "Library" / "Application Support" / "Antigravity" / "logs" / "20260630T010203"
@@ -663,6 +756,28 @@ class AntigravityRegressionRestorationTests(unittest.TestCase):
         with patch.dict(os.environ, {"ANTIGRAVITY_AGY_PATH": str(root / "other.exe")}):
             self.assertEqual(bridge.resolve_agy_executable(str(executable)), str(executable.resolve()))
 
+    def test_agy_project_autobinding_requires_unique_most_specific_match(self):
+        root = fresh_test_dir("agy-project-match")
+        workspace = root / "share" / "project"
+        workspace.mkdir(parents=True)
+        projects = root / ".gemini" / "config" / "projects"
+        projects.mkdir(parents=True)
+
+        def register(project_id, path):
+            resource = {"folderUri": path.as_uri()}
+            (projects / f"{project_id}.json").write_text(json.dumps({
+                "id": project_id,
+                "projectResources": {"resources": [resource, resource]},
+            }), encoding="utf-8")
+
+        register("share", workspace.parent)
+        register("correct", workspace)
+        with patch.object(bridge.Path, "home", return_value=root):
+            self.assertEqual(bridge.select_agy_project(str(workspace)), ("correct", "workspace_match"))
+            register("other", workspace)
+            self.assertEqual(bridge.select_agy_project(str(workspace)), ("", "ambiguous_workspace_match"))
+            self.assertEqual(bridge.select_agy_project(str(workspace), "correct"), ("correct", "explicit"))
+
     def test_resolve_model_selection_maps_verified_default_enum(self):
         with patch.object(bridge, "find_recent_model_selection", return_value=bridge.ModelSelection()):
             selection = bridge.resolve_model_selection(bridge.DEFAULT_AGY_MODEL)
@@ -721,7 +836,7 @@ class AntigravityRegressionRestorationTests(unittest.TestCase):
     def test_run_agy_prompt_timeout_terminates_tree(self):
         root = fresh_test_dir("agy-timeout")
         process = MagicMock()
-        process.communicate.side_effect = subprocess.TimeoutExpired("agy", 1)
+        process.communicate.side_effect = subprocess.TimeoutExpired("agy", 1, output=b'{"status":"SUCCESS"')
         process.poll.return_value = -9
         with patch.object(bridge, "resolve_agy_executable", return_value="agy.exe"), patch.object(
             bridge.subprocess, "Popen", return_value=process
@@ -732,6 +847,24 @@ class AntigravityRegressionRestorationTests(unittest.TestCase):
         terminate.assert_called_once_with(process)
         self.assertTrue(receipt["timed_out"])
         self.assertEqual(receipt["error_code"], "deadline_exceeded")
+
+    @unittest.skipIf(os.name == "nt", "POSIX pipe capture exposes partial output")
+    def test_run_agy_prompt_keeps_success_when_process_shutdown_hangs(self):
+        root = fresh_test_dir("agy-completed-before-exit")
+        frame = json.dumps({"status": "SUCCESS", "conversation_id": "finished", "response": "中文"}).encode("utf-8")
+        process = MagicMock()
+        process.communicate.side_effect = subprocess.TimeoutExpired("agy", 1, output=frame)
+        process.wait.side_effect = subprocess.TimeoutExpired("agy", 2)
+        process.returncode = -15
+        with patch.object(bridge, "resolve_agy_executable", return_value="agy"), patch.object(
+            bridge.subprocess, "Popen", return_value=process
+        ), patch.object(bridge, "terminate_process_tree", return_value=True) as terminate:
+            receipt = bridge.run_agy_prompt("x", model="gemini-test", workspace_path=str(root), no_transcript=True)
+        terminate.assert_called_once_with(process)
+        self.assertTrue(receipt["usable"])
+        self.assertEqual(receipt["response"], "中文")
+        self.assertEqual(receipt["exit_code"], -15)
+        self.assertEqual(receipt["post_result_cleanup"], "terminated")
 
     def test_run_agy_prompt_success_scopes_workspace(self):
         root = fresh_test_dir("agy-success-scope")
@@ -817,6 +950,28 @@ class AntigravityRegressionRestorationTests(unittest.TestCase):
         self.assertFalse(outcome["matched"])
         self.assertEqual(outcome["failure"], "Internal Error")
 
+    def test_wait_trajectory_outcome_ignores_error_from_previous_turn(self):
+        previous = [
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"items": [{"text": "old"}]}},
+            {"type": "CORTEX_STEP_TYPE_ERROR_MESSAGE", "errorMessage": {"error": {"shortError": "Verification Required"}}},
+        ]
+        current = [
+            *previous,
+            {"type": "CORTEX_STEP_TYPE_USER_INPUT", "userInput": {"items": [{"text": "new MARKER"}]}},
+            {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "plannerResponse": {"response": "OK MARKER"}},
+        ]
+        with patch.object(bridge, "get_trajectory", side_effect=[{"steps": previous}, {"steps": current}]):
+            outcome = bridge.wait_trajectory_outcome(
+                "cascade-continuation",
+                "MARKER",
+                timeout_seconds=1,
+                poll_interval_seconds=0.01,
+                session=object(),
+                turn_marker="MARKER",
+            )
+        self.assertTrue(outcome["matched"])
+        self.assertEqual(outcome["response"], "OK MARKER")
+
 
 class AntigravityRequestJournalTests(unittest.TestCase):
     def setUp(self):
@@ -855,7 +1010,7 @@ class AntigravityRequestJournalTests(unittest.TestCase):
         retry = journal.claim("retry-key", fingerprint)
         self.assertEqual(retry["kind"], "retry")
         self.assertEqual(retry["state"], "IN_PROGRESS")
-        with journal._connect_db() as db:
+        with closing(journal._connect_db()) as db:
             row = db.execute("SELECT state,cascade_id,marker,receipt FROM requests WHERE request_id=?", ("retry-key",)).fetchone()
         self.assertEqual(row, ("IN_PROGRESS", "", "", ""))
 
@@ -908,7 +1063,7 @@ class AntigravityRequestJournalTests(unittest.TestCase):
         journal_path = str(root / "requests.sqlite3")
         waited_patterns = []
 
-        def track_wait(cascade_id, pattern, session=None, deadline=None):
+        def track_wait(cascade_id, pattern, session=None, deadline=None, turn_marker=""):
             waited_patterns.append(pattern)
             return {"matched": True, "timedOut": False, "response": f"response for {pattern}", "failure": ""}
 
@@ -1154,7 +1309,7 @@ class AntigravityRequestJournalTests(unittest.TestCase):
         rpc.assert_not_called()
         agy.assert_not_called()
 
-    def test_direct_agy_receipt_keeps_request_metadata_without_exactly_once_claim(self):
+    def test_default_agy_receipt_replays_without_dispatching_twice(self):
         root = fresh_test_dir("direct-agy")
         mock_proc = MagicMock()
         mock_proc.communicate.return_value = (json.dumps({"status": "SUCCESS", "response": "ok", "conversation_id": "c-1"}), "")
@@ -1164,21 +1319,29 @@ class AntigravityRequestJournalTests(unittest.TestCase):
             bridge, "fetch_model_catalog", return_value=[]
         ), patch.object(
             bridge.subprocess, "Popen", return_value=mock_proc
-        ):
-            receipt = bridge.run_prompt(
-                "hello agy",
-                transport="agy",
+        ) as launch, patch.object(bridge, "run_visible_rpc_prompt") as rpc:
+            options = dict(
                 request_id="direct-req-id",
                 mission_id="m-1",
                 lane_id="l-1",
                 workspace_path=str(root),
+                journal_path=str(root / "requests.sqlite3"),
+                no_transcript=True,
             )
+            receipt = bridge.run_prompt("hello agy", **options)
+            replay = bridge.run_prompt("hello agy", **options)
+            conflict = bridge.run_prompt("different prompt", **options)
 
+        rpc.assert_not_called()
+        launch.assert_called_once()
         self.assertEqual(receipt["status"], "SUCCESS")
         self.assertEqual(receipt["request_id"], "direct-req-id")
         self.assertEqual(receipt["mission_id"], "m-1")
         self.assertEqual(receipt["lane_id"], "l-1")
-        self.assertEqual(receipt["delivery_guarantee"], "best_effort_no_persistent_deduplication")
+        self.assertEqual(receipt["delivery_state"], "COMPLETED")
+        self.assertEqual(replay["conversation_id"], receipt["conversation_id"])
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(conflict["delivery_state"], "CONFLICT")
 
     def test_journal_redacts_common_secrets(self):
         root = fresh_test_dir("redact-secrets")
@@ -1494,7 +1657,7 @@ class AntigravityModelPolicyTests(unittest.TestCase):
         ), patch.object(
             bridge, "wait_trajectory_outcome", return_value={"matched": True, "timedOut": False, "response": "ok", "failure": ""}
         ):
-            rec = bridge.run_prompt("test prompt", journal_path=journal_path, workspace_path=str(root))
+            rec = bridge.run_prompt("test prompt", transport="rpc", journal_path=journal_path, workspace_path=str(root))
             self.assertEqual(rec["status"], "COMPLETED")
             self.assertEqual(rec["model"], bridge.DEFAULT_AGY_MODEL)
             self.assertEqual(rec["model_source"], "catalog")
@@ -1875,7 +2038,7 @@ class AntigravityLaneCoordinationTests(unittest.TestCase):
                 auto_launch=True,
             )
         self.assertEqual(rec["delivery_state"], "NOT_SENT")
-        with journal._connect_db() as db:
+        with closing(journal._connect_db()) as db:
             remaining = db.execute(
                 "SELECT quota_remaining FROM lane_leases WHERE mission_id=? AND lane_id=?",
                 ("mission-1", "lane-A"),

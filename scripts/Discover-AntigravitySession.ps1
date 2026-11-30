@@ -71,10 +71,6 @@ function Get-AntigravitySessionInfoFromText {
     $httpsPort = Get-LastRegexValue -Text $LanguageServerLogText -Pattern 'port at\s+(\d+)\s+for HTTPS' -Group 1
     $httpPort = Get-LastRegexValue -Text $LanguageServerLogText -Pattern 'port at\s+(\d+)\s+for HTTP' -Group 1
 
-    if (-not $csrfToken) {
-        throw 'Unable to locate Antigravity CSRF token in main.log'
-    }
-
     if (-not $localUrl) {
         throw 'Unable to locate Antigravity local URL in main.log'
     }
@@ -97,6 +93,68 @@ function Get-AntigravitySessionInfoFromText {
         HttpsPort = [int]$httpsPort
         HttpPort = [int]$httpPort
         ProcessId = [int]$processId
+    }
+}
+
+function ConvertFrom-AntigravityProcessCommandLine {
+    param([string]$CommandLine, [string]$Platform)
+
+    $executable = [regex]::Match($CommandLine, '^\s*(?:"([^"]+)"|(\S+))')
+    if (-not $executable.Success) { return '' }
+    $path = if ($executable.Groups[1].Success) { $executable.Groups[1].Value } else { $executable.Groups[2].Value }
+    $name = ($path -split '[\\/]')[-1]
+    $expected = if ($Platform -eq 'Windows') { 'language_server.exe' } else { 'language_server' }
+    if ($name -ne $expected -or $CommandLine -notmatch '(?:^|\s)--standalone(?:\s|$)' -or
+        $CommandLine -notmatch '(?:^|\s)--override_ide_name\s+(?:antigravity|hub|"antigravity"|"hub")(?:\s|$)') { return '' }
+    $tokens = [regex]::Matches($CommandLine, '(?:^|\s)--csrf_token\s+([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})(?=\s|$)')
+    if ($tokens.Count -eq 1) { return $tokens[0].Groups[1].Value }
+    return ''
+}
+
+function Get-AntigravityLiveProcessCsrfToken {
+    param([int]$ProcessId, [string]$Platform)
+
+    if ($ProcessId -le 0 -or $Platform -notin @('Windows', 'macOS', 'Linux')) { return '' }
+    $process = $null
+    try {
+        $start = [System.Diagnostics.ProcessStartInfo]::new()
+        if ($Platform -eq 'Windows') {
+            $start.FileName = (Get-Process -Id $PID -ErrorAction Stop).Path
+            $query = "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); " +
+                "`$p=Get-CimInstance Win32_Process -Filter 'ProcessId = $ProcessId' -ErrorAction Stop; " +
+                "if (`$p.Name -eq 'language_server.exe') { `$p.CommandLine }"
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($query))
+            $start.Arguments = "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded"
+        } else {
+            $psCommand = Get-Command ps -CommandType Application -ErrorAction Stop | Select-Object -First 1
+            $start.FileName = $psCommand.Source
+            $start.Arguments = "-ww -p $ProcessId -o command="
+        }
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $process = [System.Diagnostics.Process]::new()
+        $process.StartInfo = $start
+        if (-not $process.Start()) { return '' }
+        # Drain both pipes asynchronously, but keep credentials only in memory.
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(8000)) {
+            $process.Kill()
+            $null = $process.WaitForExit(1000)
+            return ''
+        }
+        if ($process.ExitCode -ne 0 -or -not $output.Wait(1000)) { return '' }
+        return ConvertFrom-AntigravityProcessCommandLine -CommandLine $output.Result.Trim() -Platform $Platform
+    } catch {
+        return ''
+    } finally {
+        if ($process) {
+            try { if (-not $process.HasExited) { $process.Kill(); $null = $process.WaitForExit(1000) } } catch { }
+            $process.Dispose()
+        }
     }
 }
 
@@ -166,7 +224,8 @@ function Resolve-AntigravityLogPath {
     param(
         [string]$ProvidedPath,
         [string[]]$Candidates,
-        [string]$Label
+        [string]$Label,
+        [switch]$All
     )
 
     if (-not [string]::IsNullOrWhiteSpace($ProvidedPath)) {
@@ -176,11 +235,14 @@ function Resolve-AntigravityLogPath {
         return $ProvidedPath
     }
 
+    $found = @()
     foreach ($candidate in $Candidates) {
         if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate)) {
-            return $candidate
+            if (-not $All) { return $candidate }
+            $found += $candidate
         }
     }
+    if ($found.Count) { return $found }
 
     $checked = if ($Candidates) { $Candidates -join ', ' } else { '<none>' }
     throw "Antigravity $Label not found. Checked: $checked"
@@ -217,24 +279,35 @@ function Get-AntigravitySessionInfo {
         -HomeDirectory $HomeDirectory `
         -AppDataDirectory $AppDataDirectory
 
-    $resolvedMainLogPath = Resolve-AntigravityLogPath `
+    $mainPaths = @(Resolve-AntigravityLogPath `
         -ProvidedPath $MainLogPath `
         -Candidates $candidates.MainLogCandidates `
-        -Label 'main log'
+        -Label 'main log' -All)
 
-    $resolvedLanguageServerLogPath = Resolve-AntigravityLogPath `
+    $languagePaths = @(Resolve-AntigravityLogPath `
         -ProvidedPath $LanguageServerLogPath `
         -Candidates $candidates.LanguageServerLogCandidates `
-        -Label 'language server log'
+        -Label 'language server log' -All)
 
-    $mainLogText = Get-Content -LiteralPath $resolvedMainLogPath -Raw
-    $languageServerLogText = Get-Content -LiteralPath $resolvedLanguageServerLogPath -Raw
-
-    $session = Get-AntigravitySessionInfoFromText `
-        -MainLogText $mainLogText `
-        -LanguageServerLogText $languageServerLogText
-
-    $session | Add-Member -NotePropertyName MainLogPath -NotePropertyValue $resolvedMainLogPath
-    $session | Add-Member -NotePropertyName LanguageServerLogPath -NotePropertyValue $resolvedLanguageServerLogPath
-    return $session
+    $lastError = 'No matching Antigravity log pair was found'
+    foreach ($resolvedMainLogPath in $mainPaths) {
+        foreach ($resolvedLanguageServerLogPath in $languagePaths) {
+            # Automatic discovery must not mix ports/PIDs from unrelated snapshots.
+            if (([string]::IsNullOrWhiteSpace($MainLogPath) -or [string]::IsNullOrWhiteSpace($LanguageServerLogPath)) -and
+                [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($resolvedMainLogPath)) -ne
+                [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($resolvedLanguageServerLogPath))) { continue }
+            try {
+                $mainLogText = Get-Content -LiteralPath $resolvedMainLogPath -Raw -Encoding utf8
+                $languageServerLogText = Get-Content -LiteralPath $resolvedLanguageServerLogPath -Raw -Encoding utf8
+                $session = Get-AntigravitySessionInfoFromText -MainLogText $mainLogText -LanguageServerLogText $languageServerLogText
+                $liveToken = Get-AntigravityLiveProcessCsrfToken -ProcessId $session.ProcessId -Platform $candidates.Platform
+                if ($liveToken) { $session.CsrfToken = $liveToken }
+                if (-not $session.CsrfToken) { throw 'Unable to locate Antigravity CSRF token for the live session' }
+                $session | Add-Member -NotePropertyName MainLogPath -NotePropertyValue $resolvedMainLogPath
+                $session | Add-Member -NotePropertyName LanguageServerLogPath -NotePropertyValue $resolvedLanguageServerLogPath
+                return $session
+            } catch { $lastError = $_.Exception.Message }
+        }
+    }
+    throw $lastError
 }

@@ -1,7 +1,10 @@
 # End-to-End Integration Smoke Test for Antigravity Bridge
 [CmdletBinding()]
 param(
-    [switch]$SkipRpcMessage
+    [switch]$SkipRpcMessage,
+    [switch]$AllowUnavailable,
+    [string]$MainLogPath = '',
+    [string]$LanguageServerLogPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,14 +23,22 @@ if (-not (Test-Path $DiscoverScript)) {
 
 Write-Host "[1/3] Attempting Antigravity Session Discovery..." -ForegroundColor Yellow
 try {
-    $session = Get-AntigravitySessionInfo
+    $session = Get-AntigravitySessionInfo -MainLogPath $MainLogPath -LanguageServerLogPath $LanguageServerLogPath
     Write-Host "  Session Discovered!" -ForegroundColor Green
     Write-Host "  - HTTPS Port: $($session.HttpsPort)" -ForegroundColor Gray
     Write-Host "  - Process ID: $($session.ProcessId)" -ForegroundColor Gray
 } catch {
-    Write-Host "  [NOTICE] Local Antigravity instance is not currently running. Skipping live RPC call." -ForegroundColor DarkYellow
-    Write-Host "  Discovery logic test PASSED." -ForegroundColor Green
-    exit 0
+    $discoveryError = $_.Exception.Message
+    if ($AllowUnavailable) {
+        # A parser/permission/authentication failure alone is not proof that the
+        # app is offline. Only an explicit option plus a process scan permits skip.
+        $liveProcesses = @(Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -match '^language_server(?:_.+)?$' })
+        if ($liveProcesses.Count -eq 0) {
+            Write-Host 'SKIP: no live Antigravity language server; live RPC was not verified.' -ForegroundColor DarkYellow
+            exit 0
+        }
+    }
+    throw "Session discovery failed; E2E was not verified: $discoveryError"
 }
 
 # 2. Test RPC Ping / Port Connectivity
@@ -46,6 +57,11 @@ try {
 } finally {
     if ($client) { $client.Dispose() }
 }
+
+# A listening TCP socket alone does not prove the authenticated RPC service works.
+$status = Invoke-AntigravityRpc -Method 'GetUserStatus' -Body @{} -RequestTimeoutSeconds 5 -Session $session
+if (-not $status) { throw 'GetUserStatus returned an empty RPC response.' }
+Write-Host '  Authenticated read-only RPC probe PASSED.' -ForegroundColor Green
 
 # 3. Test Cascade Creation if live and not skipped
 if (-not $SkipRpcMessage -and $session) {

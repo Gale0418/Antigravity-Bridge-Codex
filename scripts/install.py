@@ -12,6 +12,7 @@ import tempfile
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 
 REQUIRED_SKILL_ITEMS = ("SKILL.md", "scripts", "mcp")
@@ -61,6 +62,7 @@ def sync_staged_items_transactional(stage: Path, destination_root: Path, items: 
     """Replace managed top-level items when Windows locks the plugin root directory."""
     backup_root = create_stage_directory(destination_root.parent, f"hot-backup-{destination_root.name}-")
     applied: list[tuple[Path, Path, bool]] = []
+    preserve_backup = False
     try:
         for item in items:
             staged = stage / item
@@ -75,7 +77,14 @@ def sync_staged_items_transactional(stage: Path, destination_root: Path, items: 
                     staged.replace(current)
             except Exception:
                 if had_current and (backup.exists() or backup.is_symlink()):
-                    backup.replace(current)
+                    try:
+                        backup.replace(current)
+                    except Exception as rollback_error:
+                        preserve_backup = True
+                        print(
+                            f"Warning: hot-sync rollback failed for {current}; recovery backup remains at {backup}: {rollback_error}",
+                            file=sys.stderr,
+                        )
                 raise
             applied.append((current, backup, had_current))
     except Exception:
@@ -85,22 +94,35 @@ def sync_staged_items_transactional(stage: Path, destination_root: Path, items: 
                 if had_current and (backup.exists() or backup.is_symlink()):
                     backup.replace(current)
             except Exception as rollback_error:
+                preserve_backup = True
                 print(f"Warning: hot-sync rollback failed for {current}: {rollback_error}", file=sys.stderr)
         raise
     finally:
-        remove_path_best_effort(backup_root)
+        if preserve_backup:
+            print(f"Warning: preserving hot-sync recovery backup at {backup_root}", file=sys.stderr)
+        else:
+            remove_path_best_effort(backup_root)
 
 
-def sync_items_transactional(source_root: Path, destination_root: Path, items: tuple[str, ...]) -> None:
+def sync_items_transactional(
+    source_root: Path,
+    destination_root: Path,
+    items: tuple[str, ...],
+    *,
+    prepare_stage: Callable[[Path, Path], None] | None = None,
+) -> None:
     """Stage a complete copy, restoring an existing install if copying fails."""
     destination_root.parent.mkdir(parents=True, exist_ok=True)
     stage = create_stage_directory(destination_root.parent, f"stage-{destination_root.name}-")
     backup = None
+    preserve_backup = False
     try:
         for item in items:
             source = source_root / item
             if source.exists():
                 copy_fresh_item(source, stage / item)
+        if prepare_stage is not None:
+            prepare_stage(stage, destination_root)
         if destination_root.exists():
             backup = unique_backup_path(destination_root.parent, f"backup-{destination_root.name}-")
             try:
@@ -116,14 +138,15 @@ def sync_items_transactional(source_root: Path, destination_root: Path, items: t
                 remove_path_strict(destination_root)
                 backup.replace(destination_root)
             except Exception as rollback_error:
+                preserve_backup = True
                 print(
-                    f"Warning: rollback cleanup failed for {destination_root}: {rollback_error}",
+                    f"Warning: rollback failed for {destination_root}; recovery backup remains at {backup}: {rollback_error}",
                     file=sys.stderr,
                 )
         raise
     finally:
         remove_path_best_effort(stage)
-        if backup is not None:
+        if backup is not None and not preserve_backup:
             remove_path_best_effort(backup)
 def legacy_plugin_name() -> str:
     return "antigravity-" + "gemini" + "-bridge"
@@ -188,6 +211,35 @@ def normalize_mcp_manifest(manifest_path: Path) -> None:
     finally:
         temporary_path.unlink(missing_ok=True)
 
+
+def validate_mcp_manifest_source(manifest_path: Path) -> None:
+    """Fail before installation if the packaged MCP script cannot be resolved."""
+    if not manifest_path.exists():
+        return
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    server = manifest.get("mcpServers", {}).get("antigravity-bridge-codex")
+    if not isinstance(server, dict):
+        raise RuntimeError(f"MCP server declaration is missing from {manifest_path}")
+    args = server.get("args")
+    if not isinstance(args, list) or not args or not isinstance(args[0], str) or not args[0].strip():
+        raise RuntimeError(f"MCP server script path is missing from {manifest_path}")
+    script_path = Path(args[0]).expanduser()
+    if not script_path.is_absolute():
+        script_path = manifest_path.parent / script_path
+    if not script_path.is_file():
+        raise RuntimeError(f"MCP server script not found: {script_path}")
+
+
+def validate_plugin_manifest_source(manifest_path: Path) -> dict:
+    """Require a JSON object before the installer starts replacing roots."""
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Unable to read plugin manifest object from {manifest_path}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise RuntimeError(f"Plugin manifest must be a JSON object: {manifest_path}")
+    return manifest
+
 def copy_fresh_item(source: Path, destination: Path) -> None:
     if not source.exists():
         return
@@ -200,7 +252,10 @@ def copy_fresh_item(source: Path, destination: Path) -> None:
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     if source.is_dir():
-        shutil.copytree(source, destination)
+        if source.name == "rust":
+            shutil.copytree(source, destination, ignore=shutil.ignore_patterns("target"))
+        else:
+            shutil.copytree(source, destination)
     else:
         shutil.copy2(source, destination)
 
@@ -275,9 +330,14 @@ def remove_legacy_install(codex_home: Path, codex_executable: Path | None) -> No
 
 
 def register_stable_mcp_server(codex_executable: Path, plugin_root: Path) -> None:
-    server_path = plugin_root / "mcp" / "antigravity_bridge_server.py"
+    server_path = plugin_root / "mcp" / "antigravity_bridge_server_v2.py"
     if not server_path.exists():
-        print(f"Warning: skipping stable MCP registration because {server_path} is missing.", file=sys.stderr)
+        server_path = plugin_root / "mcp" / "antigravity_bridge_server.py"
+    if not server_path.exists():
+        print(
+            f"Warning: skipping stable MCP registration because neither v2 nor compatibility server exists under {plugin_root / 'mcp'}.",
+            file=sys.stderr,
+        )
         return
 
     python_command = resolve_mcp_python_command()
@@ -294,11 +354,40 @@ def register_stable_mcp_server(codex_executable: Path, plugin_root: Path) -> Non
     )
 
 
-def main() -> int:
+def register_installation(
+    codex_home: Path,
+    marketplace_root: Path,
+    plugin_root: Path,
+    codex_executable: Path | None = None,
+) -> bool:
+    """Register a fully synchronized package; return false when Codex is absent."""
+    executable = codex_executable or get_codex_executable(codex_home)
+    if executable is None:
+        print("Warning: Codex executable not found; local plugin files were synced but not registered.", file=sys.stderr)
+        return False
+    print(f"Registering marketplace with {executable}")
+    run_native_or_throw(executable, "plugin", "marketplace", "add", str(marketplace_root))
+    print("Installing or refreshing local plugin antigravity-bridge-codex@antigravity-bridge-codex-local")
+    run_native_or_throw(
+        executable,
+        "plugin",
+        "add",
+        "antigravity-bridge-codex@antigravity-bridge-codex-local",
+    )
+    register_stable_mcp_server(executable, plugin_root)
+    return True
+
+
+def main(
+    *,
+    register: bool = True,
+    cleanup_legacy: bool = True,
+    prepare_stage: Callable[[str, Path, Path], None] | None = None,
+    extra_items: tuple[str, ...] = (),
+) -> int:
     source_root = Path(__file__).resolve().parent.parent
     codex_home = get_codex_home()
     codex_executable = get_codex_executable(codex_home)
-    remove_legacy_install(codex_home, codex_executable)
 
     skill_root = codex_home / "skills" / "antigravity-bridge-codex"
     marketplace_root = codex_home / "local-marketplaces" / "antigravity-bridge-codex"
@@ -307,19 +396,41 @@ def main() -> int:
     repo_plugin_manifest_path = source_root / ".codex-plugin" / "plugin.json"
     installed_plugin_manifest_path = plugin_root / ".codex-plugin" / "plugin.json"
 
+    # Validate every source used by this install before any destination or
+    # legacy state is changed. A missing plugin manifest retains skill-only
+    # installation behavior, but malformed managed manifests fail closed.
     validate_source_items(source_root, REQUIRED_SKILL_ITEMS, "skill")
+    validate_mcp_manifest_source(source_root / ".mcp.json")
+    has_plugin = repo_plugin_manifest_path.exists()
+    if has_plugin:
+        validate_source_items(source_root, (".codex-plugin", "SKILL.md", "scripts", "mcp"), "plugin")
+        validate_plugin_manifest_source(repo_plugin_manifest_path)
+
     print(f"Installing personal skill from {source_root} to {skill_root}")
-    sync_items_transactional(source_root, skill_root, SKILL_ITEMS)
+    sync_items_transactional(
+        source_root,
+        skill_root,
+        SKILL_ITEMS + extra_items,
+        prepare_stage=(lambda stage, destination: prepare_stage("skill", stage, destination))
+        if prepare_stage is not None
+        else None,
+    )
     normalize_mcp_manifest(skill_root / ".mcp.json")
 
-    if not repo_plugin_manifest_path.exists():
+    if not has_plugin:
         print(f"Warning: skipping local plugin sync because {repo_plugin_manifest_path} is missing.", file=sys.stderr)
         print("Install completed.")
         return 0
 
-    validate_source_items(source_root, (".codex-plugin", "SKILL.md", "scripts", "mcp"), "plugin")
     print(f"Syncing local plugin package to {plugin_root}")
-    sync_items_transactional(source_root, plugin_root, PLUGIN_ITEMS)
+    sync_items_transactional(
+        source_root,
+        plugin_root,
+        PLUGIN_ITEMS + extra_items,
+        prepare_stage=(lambda stage, destination: prepare_stage("plugin", stage, destination))
+        if prepare_stage is not None
+        else None,
+    )
     normalize_mcp_manifest(plugin_root / ".mcp.json")
 
     plugin_manifest = json.loads(installed_plugin_manifest_path.read_text(encoding="utf-8"))
@@ -354,16 +465,13 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    if codex_executable is None:
-        print("Warning: Codex executable not found; local plugin files were synced but not registered.", file=sys.stderr)
+    if not register:
         print("Install completed.")
         return 0
 
-    print(f"Registering marketplace with {codex_executable}")
-    run_native_or_throw(codex_executable, "plugin", "marketplace", "add", str(marketplace_root))
-    print("Installing or refreshing local plugin antigravity-bridge-codex@antigravity-bridge-codex-local")
-    run_native_or_throw(codex_executable, "plugin", "add", "antigravity-bridge-codex@antigravity-bridge-codex-local")
-    register_stable_mcp_server(codex_executable, plugin_root)
+    registered = register_installation(codex_home, marketplace_root, plugin_root, codex_executable)
+    if registered and cleanup_legacy:
+        remove_legacy_install(codex_home, codex_executable)
     print("Install completed.")
     return 0
 

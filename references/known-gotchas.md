@@ -35,6 +35,20 @@ Antigravity restarts can rotate:
 
 Rediscover current session information from logs. Do not persist and reuse old ports/tokens as configuration.
 
+The latest log token may belong to an older language-server launch. Discovery
+therefore prefers the token from that exact live PID's validated Antigravity
+command line, including Windows via a bounded CIM query. A 401/403 with a live
+process is not by itself proof that the account logged out. Probe through a
+fresh v2 CLI before asking for login; after an update, an existing MCP process
+can still hold the old discovery code. Never expose the command line or token.
+
+Current Hub builds may use `--override_ide_name hub`; both `hub` and
+`antigravity` are valid only on the verified standalone language-server
+executable. A slow process query can fall back to an older log credential;
+the query has an eight-second bound, and the same NOT_SENT request can retry
+after fresh discovery. Do not broaden the executable or IDE-name checks to
+unrelated processes.
+
 ## 4. The compatibility Python layer is still required
 
 The repository is not yet pure Rust.
@@ -77,6 +91,20 @@ Important event types include:
 
 Raw trajectories can be large. Keep them out of normal receipts unless debugging.
 
+`GetCascadeTrajectory` can return HTTP 500 with `trajectory not found`. The
+Python bridge recognizes that bounded response as `error_code =
+trajectory_not_found` without copying arbitrary server payloads into receipts.
+Check the live read-only health probe separately from historical pending rows.
+Do not equate this error with logout, or reset an ambiguous request to `NOT_SENT`.
+
+Before the prompt send, authorization failures report `status = INPUT_REQUIRED`
+and `delivery_state = NOT_SENT`, allowing the same request to retry after session
+recovery instead of reading a cascade that was never created. After the send,
+permission or missing-trajectory failures remain fenced from resending. The
+acknowledged StartCascade ID is persisted before delivery, including when the
+server returns an ID different from the proposed one. Older pending rows lack
+this stage evidence and must not be automatically reclassified.
+
 ## 7. Model wiring can be version-sensitive
 
 Antigravity executors may require both a public model id and an internal planner enum (`MODEL_PLACEHOLDER_M*`). Prefer the compatibility transport's model-selection helpers rather than hand-rolling payloads.
@@ -85,7 +113,12 @@ A model error is not evidence that delivery was never attempted. Respect the rec
 
 ## 8. `agy` visibility is not equivalent to Hub-native RPC
 
-The normal `auto` path prefers the Hub-native localhost RPC transport. `agy` is a fallback only when the RPC attempt is proven safe to fall back.
+New prompts default to the official `agy` CLI, with delivery recorded in the shared request journal. Explicit `auto` still starts with Hub-native localhost RPC and can fall back to `agy` only when that RPC attempt is proven safe to fall back. Use explicit `rpc` to reconcile a prior RPC request.
+
+On macOS and Linux, `agy` can emit its complete successful JSON result while
+Git or MCP processes delay CLI exit, especially on network workspaces. The
+bridge accepts the complete result and records any necessary process cleanup
+in `post_result_cleanup`. A partial JSON response is still an unknown delivery.
 
 Desktop/Hub visibility can vary by Antigravity version. Consume the receipt's visibility evidence instead of assuming every successful request appears in the same UI surface.
 

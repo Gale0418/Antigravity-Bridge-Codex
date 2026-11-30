@@ -45,7 +45,7 @@ impl DeliveryState {
             "PREPARING" => Self::Preparing,
             "IN_PROGRESS" => Self::InProgress,
             "DELIVERING" => Self::Delivering,
-            "ACCEPTED_PENDING" => Self::AcceptedPending,
+            "ACCEPTED_PENDING" | "AGY_FALLBACK_PENDING" => Self::AcceptedPending,
             "INPUT_REQUIRED" => Self::InputRequired,
             "DELIVERY_UNKNOWN" => Self::DeliveryUnknown,
             "COMPLETED" => Self::Completed,
@@ -121,10 +121,10 @@ impl ProgressSupervisor {
             .ewma_gap_ms
             .map(|gap| gap * self.config.gap_multiplier + self.config.gap_padding_ms as f64)
             .unwrap_or(self.config.min_idle_ms as f64);
-        dynamic
-            .round()
-            .clamp(self.config.min_idle_ms as f64, self.config.max_idle_ms as f64)
-            as u64
+        dynamic.round().clamp(
+            self.config.min_idle_ms as f64,
+            self.config.max_idle_ms as f64,
+        ) as u64
     }
 
     pub fn observe(
@@ -244,7 +244,10 @@ mod tests {
         assert_eq!(
             supervisor.observe(
                 80_000,
-                ActivityFingerprint { steps: 1, ..ActivityFingerprint::default() },
+                ActivityFingerprint {
+                    steps: 1,
+                    ..ActivityFingerprint::default()
+                },
                 DeliveryState::InProgress,
             ),
             SupervisorState::Active
@@ -252,7 +255,11 @@ mod tests {
         assert_eq!(
             supervisor.observe(
                 160_000,
-                ActivityFingerprint { steps: 2, tool_events: 1, ..ActivityFingerprint::default() },
+                ActivityFingerprint {
+                    steps: 2,
+                    tool_events: 1,
+                    ..ActivityFingerprint::default()
+                },
                 DeliveryState::InProgress,
             ),
             SupervisorState::Active
@@ -261,11 +268,49 @@ mod tests {
     }
 
     #[test]
+    fn response_growth_refreshes_idle_watchdog() {
+        let mut supervisor = ProgressSupervisor::new(
+            0,
+            ActivityFingerprint::default(),
+            SupervisorConfig::default(),
+        );
+        assert_eq!(
+            supervisor.observe(
+                80_000,
+                ActivityFingerprint {
+                    response_bytes: 12,
+                    ..ActivityFingerprint::default()
+                },
+                DeliveryState::InProgress,
+            ),
+            SupervisorState::Active
+        );
+        assert_eq!(supervisor.last_progress_ms(), 80_000);
+        assert_eq!(
+            supervisor.observe(
+                100_000,
+                ActivityFingerprint {
+                    response_bytes: 12,
+                    ..ActivityFingerprint::default()
+                },
+                DeliveryState::InProgress,
+            ),
+            SupervisorState::Quiet
+        );
+    }
+
+    #[test]
     fn ambiguous_delivery_never_allows_second_writer() {
         let safety = handoff_safety(SupervisorState::Stalled, DeliveryState::DeliveryUnknown);
         assert!(safety.may_read);
         assert!(!safety.may_write_same_workspace);
         assert!(safety.remote_may_resume);
+
+        let fallback_pending = DeliveryState::parse("AGY_FALLBACK_PENDING");
+        assert_eq!(fallback_pending, DeliveryState::AcceptedPending);
+        let fallback_safety = handoff_safety(SupervisorState::Stalled, fallback_pending);
+        assert!(!fallback_safety.may_write_same_workspace);
+        assert!(fallback_safety.remote_may_resume);
     }
 
     #[test]

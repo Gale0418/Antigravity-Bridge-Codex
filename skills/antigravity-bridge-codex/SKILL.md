@@ -10,7 +10,8 @@ Read `../../SKILL.md` completely before taking task actions. That root skill fil
 Resolve bundled resources from the plugin root after reading the canonical skill:
 
 - `../../scripts/` for PowerShell and Python bridge commands
-- `../../mcp/antigravity_bridge_server.py` for the stdio MCP server
+- `../../mcp/antigravity_bridge_server_v2.py` for the primary stdio MCP server
+- `../../scripts/antigravity_bridge_v2.py` for fresh CLI recovery when an existing MCP process is stale
 - `../../references/` for gotchas, collaboration, and verification guidance
 - `../../.mcp.json` for the packaged MCP server declaration
 

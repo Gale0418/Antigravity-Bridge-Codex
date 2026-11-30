@@ -91,4 +91,79 @@ if ($fallbackSession.LanguageServerLogPath -notmatch 'ls-main\.log$') {
     throw "Expected fallback language log to come from snapshot directory, got '$($fallbackSession.LanguageServerLogPath)'"
 }
 
-Write-Host 'PASS: discovery parser fixtures look correct'
+# Existing incomplete default logs must not hide a valid snapshot, or mix PIDs.
+$staleDefault = Join-Path $fallbackRoot 'Library/Logs/Antigravity'
+$null = New-Item -ItemType Directory -Force -Path $staleDefault
+Set-Content -LiteralPath (Join-Path $staleDefault 'main.log') -Value 'startup incomplete' -Encoding utf8
+Set-Content -LiteralPath (Join-Path $staleDefault 'language_server.log') -Value ($languageLog -replace '30980', '12345') -Encoding utf8
+$recoveredSnapshot = Get-AntigravitySessionInfo -Platform macOS -HomeDirectory $fallbackRoot
+if ($recoveredSnapshot.MainLogPath -ne $expectedFallbackMainLog -or $recoveredSnapshot.ProcessId -ne 30980) {
+    throw 'Incomplete default logs must recover using a coherent snapshot pair'
+}
+try {
+    $null = Get-AntigravitySessionInfo -MainLogPath (Join-Path $staleDefault 'main.log') -LanguageServerLogPath (Join-Path $staleDefault 'language_server.log') -Platform macOS
+    throw 'Explicit invalid logs must fail without selecting other files'
+} catch {
+    if ($_.Exception.Message -notmatch 'Unable to locate Antigravity local URL') { throw }
+}
+$customLogDir = Join-Path $fallbackRoot 'custom'
+$null = New-Item -ItemType Directory -Force -Path $customLogDir
+Set-Content -LiteralPath (Join-Path $customLogDir 'main.log') -Value $mainLog -Encoding utf8
+Set-Content -LiteralPath (Join-Path $customLogDir 'language_server.log') -Value $languageLog -Encoding utf8
+foreach ($explicitSide in @('MainLogPath', 'LanguageServerLogPath')) {
+    $partial = @{ Platform = 'macOS'; HomeDirectory = $fallbackRoot }
+    $partial[$explicitSide] = Join-Path $customLogDir $(if ($explicitSide -eq 'MainLogPath') { 'main.log' } else { 'language_server.log' })
+    foreach ($unspecified in @('', '   ')) {
+        $partial[$(if ($explicitSide -eq 'MainLogPath') { 'LanguageServerLogPath' } else { 'MainLogPath' })] = $unspecified
+        try {
+            $null = Get-AntigravitySessionInfo @partial
+            throw 'A single explicit path must not mix with an unrelated automatic snapshot'
+        } catch {
+            if ($_.Exception.Message -notmatch 'No matching Antigravity log pair') { throw }
+        }
+    }
+}
+
+$currentToken = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+$validCommand = '"C:\Program Files\Antigravity\language_server.exe" --standalone --override_ide_name antigravity --csrf_token ' + $currentToken
+if ((ConvertFrom-AntigravityProcessCommandLine -CommandLine $validCommand -Platform Windows) -ne $currentToken) {
+    throw 'Live token parser should accept a quoted Windows executable'
+}
+foreach ($taskHubName in @('hub', '"hub"')) {
+    $taskHubCommand = $validCommand -replace '--override_ide_name antigravity', "--override_ide_name $taskHubName"
+    if ((ConvertFrom-AntigravityProcessCommandLine -CommandLine $taskHubCommand -Platform Windows) -ne $currentToken) {
+        throw 'Live token parser should accept the Antigravity Hub executable'
+    }
+}
+foreach ($invalidCommand in @(
+    ('python.exe --standalone --override_ide_name antigravity --csrf_token ' + $currentToken),
+    ($validCommand -replace '--standalone ', '--standalone-other '),
+    ($validCommand -replace 'antigravity --csrf', 'antigravity-other --csrf'),
+    ($validCommand + ' --csrf_token ' + $currentToken),
+    ($validCommand + 'extra')
+)) {
+    if (ConvertFrom-AntigravityProcessCommandLine -CommandLine $invalidCommand -Platform Windows) {
+        throw 'Live token parser accepted an unrelated or malformed process'
+    }
+}
+$originalLiveQuery = ${function:Get-AntigravityLiveProcessCsrfToken}
+try {
+    ${function:Get-AntigravityLiveProcessCsrfToken} = { param($ProcessId, $Platform) return 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }
+    $rotatedSession = Get-AntigravitySessionInfo -MainLogPath $mainLogPath -LanguageServerLogPath $languageLogPath -Platform Windows
+    if ($rotatedSession.CsrfToken -ne $currentToken) { throw 'Live token must override the stale log token' }
+    Set-Content -LiteralPath $mainLogPath -Value 'Local: https://127.0.0.1:50608/' -Encoding utf8
+    $missingTokenSession = Get-AntigravitySessionInfo -MainLogPath $mainLogPath -LanguageServerLogPath $languageLogPath -Platform Windows
+    if ($missingTokenSession.CsrfToken -ne $currentToken) { throw 'Live token must recover a token-free log' }
+    ${function:Get-AntigravityLiveProcessCsrfToken} = { param($ProcessId, $Platform) return '' }
+    try {
+        $null = Get-AntigravitySessionInfo -MainLogPath $mainLogPath -LanguageServerLogPath $languageLogPath -Platform Windows
+        throw 'Missing both live and log tokens should fail'
+    } catch {
+        if ($_.Exception.Message -notmatch 'Unable to locate Antigravity CSRF token for the live session') { throw }
+    }
+    Set-Content -LiteralPath $mainLogPath -Value $mainLog -Encoding utf8
+    $logFallback = Get-AntigravitySessionInfo -MainLogPath $mainLogPath -LanguageServerLogPath $languageLogPath -Platform Windows
+    if ($logFallback.CsrfToken -ne $session.CsrfToken) { throw 'Unavailable live query should retain log fallback' }
+} finally { ${function:Get-AntigravityLiveProcessCsrfToken} = $originalLiveQuery }
+
+Write-Host 'PASS: discovery parser, rotated credentials, and fallback fixtures look correct'

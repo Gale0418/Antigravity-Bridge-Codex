@@ -9,7 +9,10 @@ capability snapshot.
 from __future__ import annotations
 
 import json
+import math
+import re
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +56,7 @@ def tools() -> list[dict[str, Any]]:
     return [
         {
             "name": "antigravity_prompt",
-            "description": "Run an idempotent Hub-native visible RPC prompt first; retain request_id and reuse it for retries. Auto falls back to agy only before delivery begins.",
+            "description": "Run a prompt through the official agy CLI by default. Reuse request_id for retries. Use rpc explicitly to reconcile an existing RPC cascade.",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],
@@ -65,7 +68,7 @@ def tools() -> list[dict[str, Any]]:
                         "type": "string",
                         "description": "Optional explicit model id. Omit it to select the first eligible Gemini model from the live agy catalog.",
                     },
-                    "transport": {"type": "string", "enum": ["auto", "rpc", "agy"], "default": "auto"},
+                    "transport": {"type": "string", "enum": ["auto", "rpc", "agy"], "default": bridge.DEFAULT_PROMPT_TRANSPORT},
                     "timeout_seconds": {"type": "integer", "default": 90},
                     "agy_executable": {"type": "string", "default": "agy"},
                     "no_transcript": {"type": "boolean", "default": False},
@@ -168,14 +171,44 @@ def optional_bool(arguments: dict[str, Any], name: str, default: bool) -> bool:
     return value
 
 
+def validate_tool_arguments(name: str, arguments: dict[str, Any]) -> None:
+    """Validate declared types before discovery or any remote side effect."""
+    declaration = next((tool for tool in tools() if tool["name"] == name), None)
+    if declaration is None:
+        raise RuntimeError(f"Unknown tool: {name}")
+    schema = declaration["inputSchema"]
+    for key in schema.get("required", []):
+        require_string(arguments, key)
+    for key, spec in schema["properties"].items():
+        if key not in arguments:
+            continue
+        value = arguments[key]
+        kind = spec["type"]
+        valid = (
+            isinstance(value, str) if kind == "string" else
+            isinstance(value, bool) if kind == "boolean" else
+            type(value) is int if kind == "integer" else
+            type(value) in {int, float} and math.isfinite(value) if kind == "number" else False
+        )
+        if not valid:
+            raise RuntimeError(f"Argument '{key}' must be a {kind}")
+        if "enum" in spec and value not in spec["enum"]:
+            raise RuntimeError(f"Argument '{key}' must be one of: {', '.join(spec['enum'])}")
+        if key in {"timeout_seconds", "auto_launch_timeout_seconds", "auto_launch_poll_interval_seconds"} and value <= 0:
+            raise RuntimeError(f"Argument '{key}' must be greater than zero")
+        if key in {"pattern", "wait_pattern"}:
+            re.compile(value)
+
+
 def call_tool(name: str, arguments: dict[str, Any]) -> Any:
+    validate_tool_arguments(name, arguments)
     if name == "antigravity_prompt":
         prompt = require_string(arguments, "prompt")
         receipt = bridge.run_prompt(
             prompt,
             conversation_id=str(arguments.get("conversation_id") or ""),
             model=str(arguments.get("model") or ""),
-            transport=str(arguments.get("transport") or "auto"),
+            transport=str(arguments.get("transport") or bridge.DEFAULT_PROMPT_TRANSPORT),
             timeout_seconds=int(arguments.get("timeout_seconds", 90)),
             executable=str(arguments.get("agy_executable") or ""),
             workspace_path=str(arguments.get("workspace_path") or ""),
@@ -194,7 +227,7 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
         return receipt
     if name == "antigravity_discover":
         session = bridge.get_session_info()
-        return session.public_dict(bool(arguments.get("show_secret", False)))
+        return session.public_dict(optional_bool(arguments, "show_secret", False))
 
     if name == "antigravity_smoke":
         session = bridge.get_session_info()
@@ -242,10 +275,12 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
     if name == "antigravity_send":
         cascade_id = require_string(arguments, "cascade_id")
         text = require_string(arguments, "text")
+        marker = f"ANTIGRAVITY_BRIDGE_MARKER_{uuid.uuid4().hex}"
+        marked_text = f"{text.rstrip()}\n\nPlease finish your reply with this exact marker on its own line: {marker}"
         session = bridge.get_session_info()
         bridge.send_message(
             cascade_id,
-            text,
+            marked_text,
             arguments.get("model", ""),
             bool(arguments.get("omit_requested_model", False)),
             session,
@@ -255,6 +290,7 @@ def call_tool(name: str, arguments: dict[str, Any]) -> Any:
             arguments.get("wait_pattern", "(?s).+"),
             int(arguments.get("timeout_seconds", 90)),
             session=session,
+            turn_marker=marker,
         )
         if outcome["timedOut"] and not arguments.get("allow_timeout", False):
             raise RuntimeError(
@@ -293,8 +329,10 @@ def handle_request(request: dict[str, Any]) -> dict[str, Any] | None:
                 tool_name == "antigravity_prompt"
                 and isinstance(tool_result, dict)
                 and str(tool_result.get("status") or "").upper() in {"ERROR", "TIMEOUT", "CONFLICT"}
-                and str(tool_result.get("delivery_state") or "") not in {"IN_PROGRESS", "DELIVERING", "DELIVERY_UNKNOWN", "ACCEPTED_PENDING", "INPUT_REQUIRED"}
+                and str(tool_result.get("delivery_state") or "") not in {"IN_PROGRESS", "DELIVERING", "DELIVERY_UNKNOWN", "ACCEPTED_PENDING", "INPUT_REQUIRED", "AGY_FALLBACK_PENDING"}
             )
+            if tool_name in {"antigravity_smoke", "antigravity_start", "antigravity_send"} and isinstance(tool_result, dict):
+                is_error = bool(tool_result.get("failure"))
             result = text_result(tool_result, is_error)
         elif method == "ping":
             result = {}

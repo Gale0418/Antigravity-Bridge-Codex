@@ -70,6 +70,10 @@ Create one stable `request_id` before the first bridge send and retain its recei
 
 For intentional parallel experts, assign separate `lane_id` values under the same `mission_id`.
 
+Project identity is part of the current request fingerprint. Older journal rows did not retain project identity; the first matching retry binds such a row to its current project in one transaction. Later retries must match that binding. The original project cannot be reconstructed from the old hash.
+
+An expired worker must explicitly claim a new lane lease before sending another prompt; authorization, renewal, and quota consumption cannot revive its old epoch.
+
 ## Handoff contract
 
 Do not infer another worker may write from timeout, silence, local lane cancellation, or `STALLED` alone.

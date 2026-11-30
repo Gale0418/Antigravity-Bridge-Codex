@@ -45,15 +45,15 @@ python3 scripts/install_v2.py
 pwsh -NoLogo -NoProfile -File .\scripts\install-v2.ps1
 ```
 
-The v2 installer runs the proven compatibility installer first, then layers the v2 additions.
+The v2 installer reuses the compatibility installer's staging and replacement mechanism, preparing the Rust workspace and supervisor inside each complete package stage before replacing its destination.
 
 Required behavior:
 
-1. validate the managed trust capsule before mutating installed state;
+1. validate the complete plugin source, MCP manifest, and managed trust capsule before mutating installed state; skill-only source remains supported by the compatibility installer;
 2. if Cargo/Rust 1.98.1 is available, build `abc-supervisor` **before** mutating installed plugin trees;
 3. copy the Rust workspace without `target/`;
-4. install the native supervisor under `bin/` when a verified build exists;
-5. retain a functional Python compatibility watchdog when Rust 1.98.1 is unavailable;
+4. stage the native supervisor under `bin/` when a verified build exists; retain the existing native binary when no build is available;
+5. replace a destination only after its complete stage is ready; preserve recovery backups if restoration fails, and retain a functional Python compatibility watchdog when Rust 1.98.1 is unavailable;
 6. install/update the marker-scoped `$CODEX_HOME/AGENTS.md` trust capsule without overwriting user-authored text;
 7. refresh the local plugin registration only after package synchronization succeeds.
 

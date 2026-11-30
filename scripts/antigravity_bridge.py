@@ -27,12 +27,13 @@ import urllib.request
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
 
 SERVICE_PREFIX = "http://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/{method}"
 DEFAULT_WAIT_PATTERN = r"(?s).+"
+DEFAULT_PROMPT_TRANSPORT = "agy"
 DEFAULT_AGY_MODEL = "gemini-3.8-flash-high"
 KNOWN_MODEL_ENUMS = {
     "gemini-3.6-flash-high": "MODEL_PLACEHOLDER_M71",
@@ -40,7 +41,7 @@ KNOWN_MODEL_ENUMS = {
     "gemini-3.8-flash-high": "MODEL_PLACEHOLDER_M318",
 }
 
-DELIVERY_PENDING = {"PREPARING", "IN_PROGRESS", "DELIVERING", "DELIVERY_UNKNOWN", "ACCEPTED_PENDING", "INPUT_REQUIRED"}
+DELIVERY_PENDING = {"PREPARING", "IN_PROGRESS", "DELIVERING", "DELIVERY_UNKNOWN", "ACCEPTED_PENDING", "INPUT_REQUIRED", "AGY_FALLBACK_PENDING"}
 
 
 class HealthState:
@@ -609,7 +610,7 @@ def assess_health(
         if j_path.exists():
             with closing(sqlite3.connect(j_path, timeout=2.0)) as db:
                 rows = db.execute(
-                    "SELECT request_id, state FROM requests WHERE state IN ('PREPARING', 'IN_PROGRESS', 'DELIVERING', 'DELIVERY_UNKNOWN', 'ACCEPTED_PENDING', 'INPUT_REQUIRED')"
+                    "SELECT request_id, state FROM requests WHERE state IN ('PREPARING', 'IN_PROGRESS', 'DELIVERING', 'DELIVERY_UNKNOWN', 'ACCEPTED_PENDING', 'INPUT_REQUIRED', 'AGY_FALLBACK_PENDING')"
                 ).fetchall()
                 if rows:
                     details["has_pending_delivery"] = True
@@ -853,9 +854,27 @@ def request_journal_path(path: str = "") -> Path:
     return base / "AntigravityBridge" / "requests.sqlite3"
 
 
-def request_fingerprint(prompt: str, conversation_id: str, model: str, workspace_path: str, mission_id: str, lane_id: str) -> str:
+def request_fingerprint(
+    prompt: str,
+    conversation_id: str,
+    model: str,
+    workspace_path: str,
+    mission_id: str,
+    lane_id: str,
+    project_id: str = "",
+) -> str:
     # Never persist prompt text or session credentials.
-    payload = json.dumps({"prompt": prompt, "conversation_id": conversation_id, "model": model, "workspace_path": workspace_path, "mission_id": mission_id, "lane_id": lane_id}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    fields = {
+        "prompt": prompt,
+        "conversation_id": conversation_id,
+        "model": model,
+        "workspace_path": workspace_path,
+        "mission_id": mission_id,
+        "lane_id": lane_id,
+    }
+    if project_id:
+        fields["project_id"] = project_id
+    payload = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -893,7 +912,20 @@ class RequestJournal:
         self.path = request_journal_path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect_db()) as db:
+            # Serialize schema inspection and migration across concurrent
+            # bridge processes opening an older journal for the first time.
+            db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS requests (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, state TEXT NOT NULL, cascade_id TEXT NOT NULL DEFAULT '', marker TEXT NOT NULL DEFAULT '', receipt TEXT NOT NULL DEFAULT '', updated REAL NOT NULL)")
+            request_columns = {
+                str(row[1]) for row in db.execute("PRAGMA table_info(requests)").fetchall()
+            }
+            if "fingerprint_version" not in request_columns:
+                # Existing rows use the original fingerprint that omitted project_id.
+                # Keep them distinguishable so only legacy rows may be bound once.
+                db.execute(
+                    "ALTER TABLE requests ADD COLUMN fingerprint_version INTEGER NOT NULL DEFAULT 0"
+                )
+            db.execute("CREATE INDEX IF NOT EXISTS idx_requests_state ON requests(state)")
             db.execute(
                 "CREATE TABLE IF NOT EXISTS lane_leases ("
                 "mission_id TEXT NOT NULL DEFAULT '', "
@@ -917,15 +949,37 @@ class RequestJournal:
         db.execute("PRAGMA busy_timeout=5000;")
         return db
 
-    def claim(self, request_id: str, fingerprint: str) -> dict[str, Any]:
+    def claim(
+        self,
+        request_id: str,
+        fingerprint: str,
+        legacy_fingerprint: str = "",
+    ) -> dict[str, Any]:
         with closing(self._connect_db(isolation_level=None)) as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT fingerprint,state,cascade_id,marker,receipt FROM requests WHERE request_id=?", (request_id,)).fetchone()
+            row = db.execute(
+                "SELECT fingerprint,state,cascade_id,marker,receipt,fingerprint_version "
+                "FROM requests WHERE request_id=?",
+                (request_id,),
+            ).fetchone()
             if row:
-                if row[0] != fingerprint:
+                stored_fingerprint, state, cascade_id, marker, receipt, fingerprint_version = row
+                if int(fingerprint_version) == 0:
+                    legacy_expected = legacy_fingerprint or fingerprint
+                    if stored_fingerprint != legacy_expected:
+                        db.execute("COMMIT")
+                        return {"kind": "conflict"}
+                    # Bind the legacy request to the first project-aware retry.
+                    # Subsequent retries are compared using the versioned hash.
+                    db.execute(
+                        "UPDATE requests SET fingerprint=?, fingerprint_version=1 "
+                        "WHERE request_id=? AND fingerprint_version=0",
+                        (fingerprint, request_id),
+                    )
+                elif stored_fingerprint != fingerprint:
                     db.execute("COMMIT")
                     return {"kind": "conflict"}
-                if str(row[1]) == "NOT_SENT":
+                if str(state) == "NOT_SENT":
                     db.execute(
                         "UPDATE requests SET state='IN_PROGRESS', cascade_id='', marker='', receipt='', updated=? WHERE request_id=?",
                         (time.time(), request_id),
@@ -933,8 +987,12 @@ class RequestJournal:
                     db.execute("COMMIT")
                     return {"kind": "retry", "state": "IN_PROGRESS", "cascade_id": "", "marker": "", "receipt": {}}
                 db.execute("COMMIT")
-                return {"kind": "replay", "state": row[1], "cascade_id": row[2], "marker": row[3], "receipt": json.loads(row[4]) if row[4] else {}}
-            db.execute("INSERT INTO requests(request_id,fingerprint,state,updated) VALUES(?,?,?,?)", (request_id, fingerprint, "IN_PROGRESS", time.time()))
+                return {"kind": "replay", "state": state, "cascade_id": cascade_id, "marker": marker, "receipt": json.loads(receipt) if receipt else {}}
+            db.execute(
+                "INSERT INTO requests(request_id,fingerprint,state,updated,fingerprint_version) "
+                "VALUES(?,?,?,?,1)",
+                (request_id, fingerprint, "IN_PROGRESS", time.time()),
+            )
             db.execute("COMMIT")
         return {"kind": "new"}
 
@@ -951,6 +1009,63 @@ class RequestJournal:
             sanitized_receipt = sanitize_journal_receipt(receipt)
             db.execute("UPDATE requests SET state=?,receipt=?,updated=? WHERE request_id=?", (str(sanitized_receipt.get("delivery_state") or sanitized_receipt.get("status") or "DELIVERY_UNKNOWN"), json.dumps(sanitized_receipt, ensure_ascii=False, separators=(",", ":")), time.time(), request_id))
             db.commit()
+
+    def reserve_agy_dispatch(
+        self,
+        request_id: str,
+        fingerprint: str,
+        pending_receipt: dict[str, Any],
+        legacy_fingerprint: str = "",
+    ) -> dict[str, Any]:
+        """Reserve an agy dispatch without crossing an existing delivery fence."""
+        pending_state = pending_receipt["delivery_state"]
+        now = time.time()
+        sanitized_receipt = sanitize_journal_receipt(pending_receipt)
+        serialized_receipt = json.dumps(sanitized_receipt, ensure_ascii=False, separators=(",", ":"))
+        with closing(self._connect_db(isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT fingerprint, state, receipt, fingerprint_version "
+                "FROM requests WHERE request_id=?",
+                (request_id,),
+            ).fetchone()
+            if row:
+                stored_fingerprint, state, receipt, fingerprint_version = row
+                if int(fingerprint_version) == 0:
+                    legacy_expected = legacy_fingerprint or fingerprint
+                    if stored_fingerprint != legacy_expected:
+                        db.execute("COMMIT")
+                        return {"kind": "conflict"}
+                    db.execute(
+                        "UPDATE requests SET fingerprint=?, fingerprint_version=1 "
+                        "WHERE request_id=? AND fingerprint_version=0",
+                        (fingerprint, request_id),
+                    )
+                elif stored_fingerprint != fingerprint:
+                    db.execute("COMMIT")
+                    return {"kind": "conflict"}
+                saved = json.loads(receipt) if receipt else {}
+                if state == "NOT_SENT" and (
+                    pending_state == "AGY_FALLBACK_PENDING"
+                    or saved.get("transport") == "agy"
+                    or saved.get("safe_to_fallback") is True
+                ):
+                    cursor = db.execute(
+                        "UPDATE requests SET state=?, cascade_id='', marker='', receipt=?, updated=? WHERE request_id=? AND state='NOT_SENT'",
+                        (pending_state, serialized_receipt, now, request_id),
+                    )
+                    if cursor.rowcount == 1:
+                        db.execute("COMMIT")
+                        return {"kind": "reserved", "state": pending_state}
+                db.execute("COMMIT")
+                return {"kind": "replay", "state": state, "receipt": saved}
+
+            db.execute(
+                "INSERT INTO requests(request_id,fingerprint,state,receipt,updated,fingerprint_version) VALUES(?,?,?,?,?,1)",
+                (request_id, fingerprint, pending_state, serialized_receipt, now),
+            )
+            db.execute("COMMIT")
+            return {"kind": "reserved", "state": pending_state}
 
     def claim_lane_lease(
         self,
@@ -1078,6 +1193,9 @@ class RequestJournal:
             if curr_owner != owner_id or curr_epoch != epoch:
                 db.execute("COMMIT")
                 return {"kind": "fenced", "owner_id": curr_owner, "epoch": curr_epoch, "lane_state": "BUSY"}
+            if now >= curr_lease_until:
+                db.execute("COMMIT")
+                return {"kind": "expired", "owner_id": curr_owner, "epoch": curr_epoch, "lane_state": "EXPIRED"}
             new_lease_until = now + lease_seconds
             db.execute(
                 "UPDATE lane_leases SET lease_until=?, updated=? WHERE mission_id=? AND lane_id=?",
@@ -1119,19 +1237,22 @@ class RequestJournal:
         with closing(self._connect_db(isolation_level=None)) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT owner_id, epoch, quota_remaining, cancelled FROM lane_leases WHERE mission_id=? AND lane_id=?",
+                "SELECT owner_id, epoch, lease_until, quota_remaining, cancelled FROM lane_leases WHERE mission_id=? AND lane_id=?",
                 (mission_id, lane_id),
             ).fetchone()
             if not row:
                 db.execute("COMMIT")
                 return {"kind": "not_found", "lane_state": "UNBOUND"}
-            curr_owner, curr_epoch, curr_quota, cancelled = row
+            curr_owner, curr_epoch, curr_lease_until, curr_quota, cancelled = row
             if cancelled:
                 db.execute("COMMIT")
                 return {"kind": "cancelled", "lane_state": "CANCELLED"}
             if curr_owner != owner_id or curr_epoch != epoch:
                 db.execute("COMMIT")
                 return {"kind": "fenced", "owner_id": curr_owner, "epoch": curr_epoch, "lane_state": "BUSY"}
+            if now >= curr_lease_until:
+                db.execute("COMMIT")
+                return {"kind": "expired", "owner_id": curr_owner, "epoch": curr_epoch, "lane_state": "EXPIRED"}
             if curr_quota < 0:
                 db.execute("COMMIT")
                 return {"kind": "ok", "quota_remaining": -1, "lane_state": "ACTIVE"}
@@ -1264,8 +1385,18 @@ class RequestJournal:
                 effective_epoch = curr_epoch
                 remaining_quota = curr_quota
             else:
-                effective_epoch = max(curr_epoch + 1, epoch if epoch > 0 else curr_epoch + 1)
-                remaining_quota = quota if quota >= 0 else curr_quota
+                # Authorization must never revive an expired worker's token.
+                # A caller must first claim the lane, which fences the stale
+                # epoch, then authorize with the newly issued epoch.
+                db.execute("COMMIT")
+                return {
+                    "authorized": False,
+                    "status": "LEASE_EXPIRED",
+                    "error": f"Lane lease expired for '{lane_id}'; claim the lane to obtain a new epoch",
+                    "owner_id": curr_owner,
+                    "epoch": curr_epoch,
+                    "lane_state": "EXPIRED",
+                }
 
             if remaining_quota >= 0:
                 if remaining_quota <= 0:
@@ -1576,18 +1707,18 @@ def resolve_model_policy(
             matched_id = recent.model_id if recent.model_enum == explicit_model else explicit_model
             return ModelPolicyResult(matched_id, "explicit", f"explicit model enum {explicit_model} requested", explicit_model)
         enum = recent.model_enum if recent.model_id == explicit_model and recent.model_enum else KNOWN_MODEL_ENUMS.get(explicit_model, "")
-        if not enum:
+        if for_rpc and not enum:
             enum = lookup_rpc_model_enum(explicit_model)
         return ModelPolicyResult(explicit_model, "explicit", f"explicit --model {explicit_model} requested", enum)
 
     if env_model:
         enum = recent.model_enum if recent.model_id == env_model and recent.model_enum else KNOWN_MODEL_ENUMS.get(env_model, "")
-        if not enum:
+        if for_rpc and not enum:
             enum = lookup_rpc_model_enum(env_model)
         return ModelPolicyResult(env_model, "environment", f"ANTIGRAVITY_MODEL environment variable {env_model} set", enum)
 
     catalog_models = fetch_model_catalog(executable, force_refresh=force_refresh_catalog)
-    if not catalog_models:
+    if for_rpc and not catalog_models:
         catalog_models = prioritize_live_rpc_catalog(fetch_rpc_model_catalog())
     ranked_candidates = filter_and_rank_catalog_models(catalog_models, lane_id=lane_id)
     if ranked_candidates:
@@ -1597,7 +1728,7 @@ def resolve_model_policy(
             proven_enum = KNOWN_MODEL_ENUMS[best]
         elif recent.model_id == best and recent.model_enum:
             proven_enum = recent.model_enum
-        if not proven_enum:
+        if for_rpc and not proven_enum:
             proven_enum = lookup_rpc_model_enum(best)
 
         if for_rpc:
@@ -1651,8 +1782,6 @@ def session_from_text(main_log_text: str, language_server_log_text: str) -> dict
     https_port = last_regex_value(language_server_log_text, r"port at\s+(\d+)\s+for HTTPS", 1)
     http_port = last_regex_value(language_server_log_text, r"port at\s+(\d+)\s+for HTTP", 1)
 
-    if not csrf_token:
-        raise RuntimeError("Unable to locate Antigravity CSRF token in main.log")
     if not local_url:
         raise RuntimeError("Unable to locate Antigravity local URL in main.log")
 
@@ -1663,7 +1792,7 @@ def session_from_text(main_log_text: str, language_server_log_text: str) -> dict
         raise RuntimeError("Unable to locate Antigravity language server pid in language_server.log")
 
     return {
-        "csrf_token": csrf_token,
+        "csrf_token": csrf_token or "",
         "local_url": local_url,
         "https_port": int(https_port),
         "http_port": int(http_port),
@@ -1755,8 +1884,14 @@ def get_session_info(
         main_path.read_text(encoding="utf-8", errors="replace"),
         language_path.read_text(encoding="utf-8", errors="replace"),
     )
+    # Antigravity 2.17 no longer logs the token when it restarts the language
+    # server. Prefer the token of the exact live PID over an older log entry.
+    live_token = live_process_csrf_token(data["process_id"], candidates["platform"])
+    csrf_token = live_token or data["csrf_token"]
+    if not csrf_token:
+        raise RuntimeError("Unable to locate Antigravity CSRF token for the live session")
     return AntigravitySession(
-        csrf_token=data["csrf_token"],
+        csrf_token=csrf_token,
         local_url=data["local_url"],
         https_port=data["https_port"],
         http_port=data["http_port"],
@@ -1839,6 +1974,58 @@ def resolve_model_selection(model: str = "", conversation_directory: str = "") -
     return ModelSelection(policy.model_id, policy.model_enum)
 
 
+def live_process_csrf_token(process_id: int, platform_name: str = "") -> str:
+    """Read only the current Antigravity language server's local CSRF token."""
+    platform = get_platform(platform_name)
+    if platform not in {"Windows", "macOS", "Linux"} or process_id <= 0:
+        return ""
+    if platform == "Windows":
+        powershell = shutil.which("pwsh") or str(
+            PureWindowsPath(os.environ.get("SystemRoot", r"C:\Windows"))
+            / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        )
+        # Query only the PID discovered from the language-server log. Keep the
+        # command line in memory; it contains credentials and must not be logged.
+        script = (
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); "
+            f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {int(process_id)}' "
+            "-ErrorAction Stop; "
+            "if ($p.Name -eq 'language_server.exe') { $p.CommandLine }"
+        )
+        query = [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
+    else:
+        query = ["ps", "-ww", "-p", str(process_id), "-o", "command="]
+    try:
+        result = subprocess.run(
+            query,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            check=False,
+            **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if platform == "Windows" else {}),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    command = result.stdout.strip() if result.returncode == 0 else ""
+    executable = re.match(r'^\s*(?:"([^"]+)"|(\S+))', command)
+    if not executable:
+        return ""
+    name = re.split(r"[\\/]", executable.group(1) or executable.group(2))[-1]
+    if name.lower() != ("language_server.exe" if platform == "Windows" else "language_server"):
+        return ""
+    if not re.search(r"(?:^|\s)--standalone(?:\s|$)", command) or not re.search(
+        r'(?:^|\s)--override_ide_name\s+(?:antigravity|hub|"antigravity"|"hub")(?:\s|$)', command
+    ):
+        return ""
+    matches = re.findall(
+        r"(?:^|\s)--csrf_token\s+([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})(?=\s|$)",
+        command,
+    )
+    return matches[0] if len(matches) == 1 else ""
+
+
 def convert_to_file_uri(path_value: str) -> str:
     if re.match(r"^[\\/]{2}[^\\/]", path_value):
         raise RuntimeError(f"UNC paths are currently not supported: {path_value}")
@@ -1870,6 +2057,8 @@ def resolve_agy_executable(explicit: str = "") -> str:
     path_match = shutil.which("agy")
     if path_match:
         candidates.append(path_match)
+    if os.name != "nt":
+        candidates.append(str(Path.home() / ".local" / "bin" / "agy"))
     for candidate in candidates:
         if not candidate:
             continue
@@ -1924,8 +2113,12 @@ def agy_receipt(
     exit_code: int | None = None,
     timed_out: bool = False,
     elapsed_seconds: float = 0.0,
+    post_result_cleanup: str = "",
 ) -> dict[str, Any]:
-    usable = status == "SUCCESS" and not timed_out and exit_code == 0 and not error
+    usable = (
+        status == "SUCCESS" and not timed_out and not error
+        and (exit_code == 0 or bool(post_result_cleanup))
+    )
     return {
         "transport": "agy",
         "legacy": False,
@@ -1941,9 +2134,55 @@ def agy_receipt(
         "exit_code": exit_code,
         "timed_out": timed_out,
         "elapsed_seconds": round(elapsed_seconds, 3),
+        "post_result_cleanup": post_result_cleanup,
         "usable": usable,
         "resume_command": f"agy --conversation {conversation_id}" if conversation_id else "",
     }
+
+
+def communicate_agy(process: subprocess.Popen[str], timeout_seconds: float) -> tuple[str, str, str]:
+    """Accept a terminal agy JSON envelope even if CLI shutdown is delayed."""
+    if os.name == "nt":
+        stdout, stderr = process.communicate(timeout=timeout_seconds)
+        return stdout, stderr, ""
+
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        remaining = max(0.0, deadline - time.monotonic())
+        interval = min(1.0, remaining)
+        try:
+            stdout, stderr = process.communicate(timeout=interval)
+            return stdout, stderr, ""
+        except subprocess.TimeoutExpired as exc:
+            # POSIX communicate() retains captured output across retries. agy
+            # emits one final JSON document before its Git/MCP workers exit.
+            stdout = (exc.output or b"").decode("utf-8", errors="replace")
+            stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
+            try:
+                result = json.loads(stdout) if stdout else None
+            except ValueError:
+                result = None
+            if (
+                isinstance(result, dict)
+                and result.get("status") == "SUCCESS"
+                and isinstance(result.get("conversation_id"), str)
+                and result["conversation_id"].strip()
+                and isinstance(result.get("response"), str)
+                and result["response"].strip()
+                and not result.get("error")
+            ):
+                try:
+                    process.wait(timeout=min(2.0, max(0.0, deadline - time.monotonic())))
+                    return stdout, stderr, ""
+                except subprocess.TimeoutExpired:
+                    cleaned = terminate_process_tree(process)
+                    return stdout, stderr, "terminated" if cleaned else "pending"
+                finally:
+                    for pipe in (process.stdout, process.stderr):
+                        if pipe is not None:
+                            pipe.close()
+            if interval >= remaining:
+                raise
 
 
 def transcript_root() -> Path:
@@ -1961,7 +2200,8 @@ def select_agy_project(workspace_path: str, requested_project_id: str = "") -> t
     if requested_project_id.strip():
         return requested_project_id.strip(), "explicit"
     projects_root = Path.home() / ".gemini" / "config" / "projects"
-    best: tuple[int, str] = (0, "")
+    best_score = 0
+    best_projects: set[str] = set()
     workspace = Path(workspace_path).resolve()
     try:
         config_paths = list(projects_root.glob("*.json"))
@@ -1986,9 +2226,17 @@ def select_agy_project(workspace_path: str, requested_project_id: str = "") -> t
             if workspace == candidate or candidate in workspace.parents:
                 score = len(str(candidate))
                 project_id = str(config.get("id") or config_path.stem)
-                if score > best[0]:
-                    best = (score, project_id)
-    return (best[1], "workspace_match") if best[1] else ("", "")
+                if score > best_score:
+                    best_score = score
+                    best_projects.clear()
+                if score == best_score:
+                    best_projects.add(project_id)
+    if len(best_projects) == 1:
+        return best_projects.pop(), "workspace_match"
+    if best_projects:
+        # Equally specific matches can have different files and permissions.
+        return "", "ambiguous_workspace_match"
+    return "", ""
 
 
 def protect_transcript_text(value: Any) -> str:
@@ -2112,7 +2360,7 @@ def run_agy_prompt(
             elapsed_seconds=time.monotonic() - started,
         ), prompt, no_transcript, selected_project_id, selected_project_source)
     try:
-        stdout, stderr = process.communicate(timeout=timeout_seconds)
+        stdout, stderr, post_result_cleanup = communicate_agy(process, timeout_seconds)
     except subprocess.TimeoutExpired:
         terminated = terminate_process_tree(process)
         return finalize_agy_receipt(agy_receipt(
@@ -2163,12 +2411,16 @@ def run_agy_prompt(
     if "unknown model" in error_text.lower() or "invalid model" in error_text.lower():
         invalidate_model_catalog_cache()
     status = str(raw.get("status") or ("SUCCESS" if process.returncode == 0 else "ERROR")).upper()
+    # A natural nonzero exit still wins over any captured success JSON.
+    exited_with_error = process.returncode != 0 and (
+        not post_result_cleanup or (process.returncode is not None and process.returncode > 0)
+    )
     error_code = ""
     if "timeout waiting for response" in error_text.lower():
         error_code = "agy_response_timeout"
-    elif process.returncode != 0 or status != "SUCCESS":
+    elif exited_with_error or status != "SUCCESS":
         error_code = "agy_failed"
-    if process.returncode != 0:
+    if exited_with_error:
         status = "ERROR"
     error: Any = raw_error
     if error_code and not error:
@@ -2186,6 +2438,7 @@ def run_agy_prompt(
             workspace_path=resolved_workspace,
             exit_code=process.returncode,
             elapsed_seconds=elapsed,
+            post_result_cleanup=post_result_cleanup,
         ),
         prompt,
         no_transcript,
@@ -2197,7 +2450,24 @@ def service_uri(session: AntigravitySession, method: str) -> str:
     return SERVICE_PREFIX.format(port=session.http_port, method=method)
 
 
-def invoke_rpc(method: str, body: dict[str, Any], session: AntigravitySession | None = None, deadline: float | None = None) -> Any:
+class RpcError(RuntimeError):
+    """Keep actionable RPC facts without exposing arbitrary server payloads."""
+
+    def __init__(self, method: str, http_status: int, *, trajectory_missing: bool = False) -> None:
+        self.http_status = http_status
+        self.error_code = "trajectory_not_found" if trajectory_missing else "rpc_http_error"
+        if http_status in (401, 403):
+            message = "session expired or is not authorized; rediscover the local session"
+        else:
+            message = f"HTTP {http_status}"
+            if trajectory_missing:
+                message += "; trajectory not found"
+        super().__init__(f"Antigravity RPC {method} failed: {message}")
+
+
+def invoke_rpc(method: str, body: dict[str, Any], session: AntigravitySession | None = None, deadline: float | None = None, *, _rediscover_auth: bool = True) -> Any:
+    if deadline is None:
+        deadline = time.monotonic() + 30.0
     resolved_session = session or get_session_info()
     request = urllib.request.Request(
         service_uri(resolved_session, method),
@@ -2219,11 +2489,25 @@ def invoke_rpc(method: str, body: dict[str, Any], session: AntigravitySession | 
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = response.read()
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            message = "session expired or is not authorized; rediscover the local session"
-        else:
-            message = f"HTTP {exc.code}"
-        raise RuntimeError(f"Antigravity RPC {method} failed: {message}") from exc
+        # Only read-only calls may retry a rotated session automatically.
+        # A send/create failure stays with the delivery state machine.
+        if exc.code in (401, 403) and _rediscover_auth and method in {"GetUserStatus", "GetCascadeTrajectory"}:
+            exc.close()
+            try:
+                fresh_session = get_session_info()
+            except Exception:
+                raise RpcError(method, exc.code) from exc
+            if (fresh_session.http_port, fresh_session.csrf_token) != (resolved_session.http_port, resolved_session.csrf_token):
+                return invoke_rpc(method, body, fresh_session, deadline, _rediscover_auth=False)
+        trajectory_missing = False
+        if method == "GetCascadeTrajectory" and exc.code in (404, 500):
+            try:
+                payload = json.loads(exc.read(8192).decode("utf-8"))
+                trajectory_missing = isinstance(payload, dict) and str(payload.get("message", "")).lower().startswith("trajectory not found")
+            except (ValueError, OSError):
+                pass
+        exc.close()
+        raise RpcError(method, exc.code, trajectory_missing=trajectory_missing) from exc
     except (urllib.error.URLError, TimeoutError) as exc:
         reason = getattr(exc, "reason", None)
         if isinstance(reason, TimeoutError) or isinstance(exc, TimeoutError):
@@ -2310,6 +2594,7 @@ def _rpc_receipt(
     owner_id: str = "",
     lane_epoch: int = 0,
     lane_state: str = "",
+    dispatch_phase: str = "",
 ) -> dict[str, Any]:
     terminal = status in {"COMPLETED", "ERROR", "CONFLICT"}
     return {
@@ -2328,6 +2613,7 @@ def _rpc_receipt(
         "lane_state": lane_state or ("ACTIVE" if owner_id else "UNBOUND"),
         "status": status,
         "delivery_state": delivery_state,
+        "dispatch_phase": dispatch_phase,
         "safe_to_fallback": safe_to_fallback,
         "retryable": not terminal,
         "response": response,
@@ -2375,6 +2661,7 @@ def _reconcile_delivery(
             re.escape(marker),
             session=session,
             deadline=deadline,
+            turn_marker=marker,
         )
         if outcome.get("matched"):
             return _rpc_receipt(
@@ -2442,12 +2729,14 @@ def _reconcile_delivery(
             owner_id=owner_id,
             lane_epoch=lane_epoch,
             lane_state=lane_state,
+            dispatch_phase="reconcile",
         )
     except Exception as exc:
-        return _rpc_receipt(
+        permission_required = classify_predispatch_failure(exc) == HealthState.INPUT_REQUIRED
+        receipt = _rpc_receipt(
             cascade_id=cascade_id,
             marker=marker,
-            status="DELIVERY_UNKNOWN",
+            status="INPUT_REQUIRED" if permission_required else "DELIVERY_UNKNOWN",
             response="",
             error=str(exc),
             model=model,
@@ -2455,7 +2744,7 @@ def _reconcile_delivery(
             model_reason=model_reason,
             workspace_path=workspace_path,
             started=started,
-            delivery_state="DELIVERY_UNKNOWN",
+            delivery_state="INPUT_REQUIRED" if permission_required else "DELIVERY_UNKNOWN",
             safe_to_fallback=False,
             request_id=request_id,
             request_id_source=request_id_source,
@@ -2464,7 +2753,14 @@ def _reconcile_delivery(
             owner_id=owner_id,
             lane_epoch=lane_epoch,
             lane_state=lane_state,
+            dispatch_phase="reconcile",
         )
+        if isinstance(exc, RpcError):
+            receipt["error_code"] = exc.error_code
+            receipt["http_status"] = exc.http_status
+            if exc.error_code == "trajectory_not_found":
+                receipt["recovery_action"] = "reconcile_original_request; missing trajectory does not prove NOT_SENT"
+        return receipt
 
 
 def run_visible_rpc_prompt(
@@ -2477,6 +2773,7 @@ def run_visible_rpc_prompt(
     request_id: str = "",
     mission_id: str = "",
     lane_id: str = "",
+    project_id: str = "",
     journal_path: str = "",
     executable: str = "",
     owner_id: str = "",
@@ -2553,8 +2850,17 @@ def run_visible_rpc_prompt(
         resolved_workspace,
         mission_id,
         lane_id,
+        project_id,
     )
-    claim = journal.claim(effective_request_id, fingerprint)
+    legacy_fingerprint = request_fingerprint(
+        prompt,
+        conversation_id,
+        model,
+        resolved_workspace,
+        mission_id,
+        lane_id,
+    )
+    claim = journal.claim(effective_request_id, fingerprint, legacy_fingerprint)
 
     if claim["kind"] == "conflict":
         return _rpc_receipt(
@@ -2581,6 +2887,9 @@ def run_visible_rpc_prompt(
 
     if claim["kind"] == "replay":
         saved = claim.get("receipt") or {}
+        if saved.get("transport") == "agy" or claim.get("state") == "AGY_FALLBACK_PENDING":
+            saved["replayed"] = True
+            return saved
         prior_state = str(saved.get("delivery_state") or claim.get("state") or "")
         if prior_state not in DELIVERY_PENDING:
             saved["replayed"] = True
@@ -2719,7 +3028,7 @@ def run_visible_rpc_prompt(
                 model_reason=selected_reason,
                 workspace_path=resolved_workspace,
                 started=started,
-                delivery_state="INPUT_REQUIRED",
+                delivery_state="NOT_SENT",
                 safe_to_fallback=False,
                 request_id=effective_request_id,
                 request_id_source=request_id_source,
@@ -2728,6 +3037,7 @@ def run_visible_rpc_prompt(
                 owner_id=effective_owner_id,
                 lane_epoch=lane_epoch,
                 lane_state=lane_state,
+                dispatch_phase="prepare",
             )
             receipt["auto_launch"] = auto_launch_info
             journal.finish(effective_request_id, receipt)
@@ -2763,13 +3073,17 @@ def run_visible_rpc_prompt(
     try:
         session = session or get_session_info()
         if not conversation_id.strip():
-            new_cascade(
+            cascade = new_cascade(
                 [resolved_workspace],
                 model=selected_model,
                 cascade_id=cascade_id,
                 session=session,
                 deadline=deadline,
             )
+            # The server's acknowledged ID is authoritative. Persist it before
+            # any message can be delivered or another process can reconcile it.
+            cascade_id = str(cascade.get("cascadeId") or cascade_id)
+            journal.prepare_delivery(effective_request_id, cascade_id, marker, state="PREPARING")
     except Exception as exc:
         failure_class = classify_predispatch_failure(exc)
         if failure_class == HealthState.UNAVAILABLE:
@@ -2785,7 +3099,7 @@ def run_visible_rpc_prompt(
             model_reason=selected_reason,
             workspace_path=resolved_workspace,
             started=started,
-            delivery_state="INPUT_REQUIRED" if failure_class == HealthState.INPUT_REQUIRED else "NOT_SENT",
+            delivery_state="NOT_SENT",
             safe_to_fallback=failure_class != HealthState.INPUT_REQUIRED,
             request_id=effective_request_id,
             request_id_source=request_id_source,
@@ -2794,8 +3108,10 @@ def run_visible_rpc_prompt(
             owner_id=effective_owner_id,
             lane_epoch=lane_epoch,
             lane_state=lane_state,
+            dispatch_phase="prepare",
         )
         receipt["auto_launch"] = auto_launch_info
+        receipt["recovery_action"] = "retry_same_request_after_session_recovery" if failure_class == HealthState.INPUT_REQUIRED else "retry_same_request; prompt was not sent"
         journal.finish(effective_request_id, receipt)
         return receipt
 
@@ -2902,7 +3218,7 @@ def run_visible_rpc_prompt(
 def run_prompt(
     prompt: str,
     *,
-    transport: str = "auto",
+    transport: str = DEFAULT_PROMPT_TRANSPORT,
     conversation_id: str = "",
     model: str = "",
     timeout_seconds: int = 90,
@@ -2930,6 +3246,8 @@ def run_prompt(
         raise ValueError("transport must be one of: auto, rpc, agy")
     if timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be greater than zero")
+    if transport == "agy" and owner_id.strip():
+        raise ValueError("owner_id lane coordination is unavailable for direct agy transport")
 
     deadline = time.monotonic() + timeout_seconds
     if transport in {"auto", "rpc"}:
@@ -2942,6 +3260,7 @@ def run_prompt(
             request_id=request_id,
             mission_id=mission_id,
             lane_id=lane_id,
+            project_id=project_id,
             journal_path=journal_path,
             executable=executable,
             owner_id=owner_id,
@@ -2968,23 +3287,126 @@ def run_prompt(
             rpc_receipt["fallback_skipped"] = "global_deadline_exceeded"
             return rpc_receipt
 
-        agy_receipt_value = run_agy_prompt(
+        fallback_request_id = str(rpc_receipt.get("request_id") or request_id).strip()
+        fallback_workspace = validate_workspace_boundary(workspace_path)
+        fallback_fingerprint = request_fingerprint(
             prompt,
-            model=model,
-            timeout_seconds=remaining,
-            executable=executable,
-            workspace_path=workspace_path,
-            no_transcript=no_transcript,
-            project_id=project_id,
-            lane_id=lane_id,
+            conversation_id,
+            model,
+            fallback_workspace,
+            mission_id,
+            lane_id,
+            project_id,
         )
+        legacy_fallback_fingerprint = request_fingerprint(
+            prompt,
+            conversation_id,
+            model,
+            fallback_workspace,
+            mission_id,
+            lane_id,
+        )
+        journal = RequestJournal(journal_path)
+        pending_receipt = dict(rpc_receipt)
+        pending_receipt.update(
+            {
+                "transport": "agy",
+                "status": "AGY_FALLBACK_PENDING",
+                "delivery_state": "AGY_FALLBACK_PENDING",
+                "conversation_id": "",
+                "cascade_id": "",
+                "marker": "",
+                "response": "",
+                "error": None,
+                "usable": False,
+                "safe_to_fallback": False,
+                "fallback_used": True,
+                "attempted_transports": ["rpc", "agy"],
+                "rpc_cascade_id": rpc_receipt.get("cascade_id", ""),
+            }
+        )
+        reservation = journal.reserve_agy_dispatch(
+            fallback_request_id,
+            fallback_fingerprint,
+            pending_receipt,
+            legacy_fallback_fingerprint,
+        )
+        if reservation.get("kind") != "reserved":
+            if reservation.get("kind") == "replay" and reservation.get("receipt"):
+                replay = reservation["receipt"]
+                replay["replayed"] = True
+                return replay
+            rpc_receipt["safe_to_fallback"] = False
+            rpc_receipt["fallback_skipped"] = str(reservation.get("kind") or "reservation_failed")
+            return rpc_receipt
+
+        fallback_lane_epoch = int(rpc_receipt.get("lane_epoch", lane_epoch) or 0)
+        fallback_lane_state = str(rpc_receipt.get("lane_state") or "UNBOUND")
+        if owner_id.strip():
+            auth = journal.authorize_lane_prompt(
+                mission_id=mission_id,
+                lane_id=lane_id,
+                owner_id=owner_id.strip(),
+                epoch=fallback_lane_epoch,
+                lease_seconds=lane_lease_seconds,
+                quota=lane_quota,
+                consume_quota=True,
+            )
+            if not auth.get("authorized"):
+                blocked = dict(rpc_receipt)
+                blocked.update(
+                    {
+                        "status": auth.get("status", "LANE_BUSY"),
+                        "delivery_state": "NOT_SENT",
+                        "error": auth.get("error") or "Lane coordination rejected AGY fallback",
+                        "safe_to_fallback": False,
+                        "lane_epoch": auth.get("epoch", fallback_lane_epoch),
+                        "lane_state": auth.get("lane_state", "BUSY"),
+                        "fallback_skipped": "lane_authorization_failed",
+                    }
+                )
+                journal.finish(fallback_request_id, blocked)
+                return blocked
+            fallback_lane_epoch = int(auth.get("epoch", fallback_lane_epoch) or 0)
+            fallback_lane_state = str(auth.get("lane_state") or "ACTIVE")
+
+        try:
+            agy_receipt_value = run_agy_prompt(
+                prompt,
+                model=model,
+                timeout_seconds=remaining,
+                executable=executable,
+                workspace_path=workspace_path,
+                no_transcript=no_transcript,
+                project_id=project_id,
+                lane_id=lane_id,
+            )
+        except Exception as exc:
+            unknown = dict(pending_receipt)
+            unknown.update(
+                {
+                    "status": "DELIVERY_UNKNOWN",
+                    "delivery_state": "DELIVERY_UNKNOWN",
+                    "error": str(exc),
+                    "usable": False,
+                    "retryable": False,
+                    "owner_id": owner_id.strip(),
+                    "lane_epoch": fallback_lane_epoch,
+                    "lane_state": fallback_lane_state,
+                }
+            )
+            journal.finish(fallback_request_id, unknown)
+            return unknown
         agy_receipt_value.update(
             {
-                "request_id": rpc_receipt.get("request_id", request_id),
+                "request_id": fallback_request_id,
                 "request_id_source": rpc_receipt.get("request_id_source", "provided"),
                 "mission_id": mission_id,
                 "lane_id": lane_id,
-                "delivery_state": str(agy_receipt_value.get("status") or "ERROR"),
+                "owner_id": owner_id.strip(),
+                "lane_epoch": fallback_lane_epoch,
+                "lane_state": fallback_lane_state,
+                "delivery_state": "COMPLETED" if agy_receipt_value.get("usable") else str(agy_receipt_value.get("status") or "ERROR"),
                 "safe_to_fallback": False,
                 "retryable": False,
                 "fallback_used": True,
@@ -2999,39 +3421,77 @@ def run_prompt(
                 "visibility_evidence": "agy fallback is not a Hub-native visible cascade",
             }
         )
-        if agy_receipt_value.get("request_id"):
-            RequestJournal(journal_path).finish(
-                str(agy_receipt_value["request_id"]),
-                agy_receipt_value,
-            )
+        journal.finish(fallback_request_id, agy_receipt_value)
         return agy_receipt_value
 
-    import uuid
-
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("prompt must be a non-empty string")
+    resolved_workspace = validate_workspace_boundary(workspace_path)
     direct_request_id = request_id.strip() or str(uuid.uuid4())
-    direct_receipt = run_agy_prompt(
-        prompt,
-        conversation_id=conversation_id,
-        model=model,
-        timeout_seconds=timeout_seconds,
-        executable=executable,
-        workspace_path=workspace_path,
-        no_transcript=no_transcript,
-        project_id=project_id,
-        lane_id=lane_id,
+    request_fields = (prompt, conversation_id, model, resolved_workspace, mission_id, lane_id)
+    delivery = {
+        "request_id": direct_request_id,
+        "request_id_source": "provided" if request_id.strip() else "generated",
+        "mission_id": mission_id,
+        "lane_id": lane_id,
+        "safe_to_fallback": False,
+        "fallback_used": False,
+        "attempted_transports": ["agy"],
+        "delivery_guarantee": "at_most_once",
+    }
+    pending = agy_receipt(status="DELIVERING", model=model, workspace_path=resolved_workspace)
+    pending.update(delivery, delivery_state="DELIVERING", retryable=False)
+    journal = RequestJournal(journal_path)
+    reservation = journal.reserve_agy_dispatch(
+        direct_request_id,
+        request_fingerprint(*request_fields, project_id),
+        pending,
+        request_fingerprint(*request_fields),
     )
-    direct_receipt.update(
-        {
-            "request_id": direct_request_id,
-            "request_id_source": "provided" if request_id.strip() else "generated",
-            "mission_id": mission_id,
-            "lane_id": lane_id,
-            "delivery_state": "COMPLETED" if direct_receipt.get("usable") else str(direct_receipt.get("status") or "ERROR"),
-            "safe_to_fallback": False,
-            "retryable": False,
-            "delivery_guarantee": "best_effort_no_persistent_deduplication",
+    if reservation["kind"] == "conflict":
+        return {
+            **pending,
+            "status": "CONFLICT",
+            "delivery_state": "CONFLICT",
+            "error": "request_id was already used with different request content",
+            "attempted_transports": [],
         }
-    )
+    if reservation["kind"] == "replay":
+        saved = reservation["receipt"]
+        if saved:
+            return {**saved, "replayed": True}
+        state = reservation["state"]
+        return {
+            **pending,
+            "status": state,
+            "delivery_state": state,
+            "transport": "",
+            "attempted_transports": [],
+            "replayed": True,
+        }
+
+    try:
+        direct_receipt = run_agy_prompt(
+            prompt,
+            conversation_id=conversation_id,
+            model=model,
+            timeout_seconds=timeout_seconds,
+            executable=executable,
+            workspace_path=resolved_workspace,
+            no_transcript=no_transcript,
+            project_id=project_id,
+            lane_id=lane_id,
+        )
+    except Exception as exc:
+        direct_receipt = agy_receipt(error=str(exc), model=model, workspace_path=resolved_workspace)
+    if direct_receipt.get("usable"):
+        delivery_state = "COMPLETED"
+    elif direct_receipt.get("error_code") == "agy_unavailable":
+        delivery_state = "NOT_SENT"
+    else:
+        delivery_state = "DELIVERY_UNKNOWN"
+    direct_receipt.update(delivery, delivery_state=delivery_state, retryable=delivery_state == "NOT_SENT")
+    journal.finish(direct_request_id, direct_receipt)
     return direct_receipt
 
 def get_trajectory(cascade_id: str, verbosity: int = 2, session: AntigravitySession | None = None, deadline: float | None = None) -> Any:
@@ -3043,18 +3503,31 @@ def trajectory_steps(trajectory: Any) -> list[Any]:
     if not isinstance(trajectory, dict):
         return []
     steps = trajectory.get("steps")
-    return steps if isinstance(steps, list) else []
+    return [step for step in steps if isinstance(step, dict)] if isinstance(steps, list) else []
 
 
-def latest_planner_response_text(trajectory: Any) -> str:
-    for step in reversed(trajectory_steps(trajectory)):
+def trajectory_turn_steps(trajectory: Any, turn_marker: str = "") -> list[Any]:
+    steps = trajectory_steps(trajectory)
+    if not turn_marker:
+        return steps
+    for index in range(len(steps) - 1, -1, -1):
+        step = steps[index]
+        if step.get("type") == "CORTEX_STEP_TYPE_USER_INPUT" and turn_marker in json.dumps(
+            step.get("userInput", {}), ensure_ascii=False
+        ):
+            return steps[index + 1 :]
+    return []
+
+
+def latest_planner_response_text(trajectory: Any, turn_marker: str = "") -> str:
+    for step in reversed(trajectory_turn_steps(trajectory, turn_marker)):
         if step.get("type") == "CORTEX_STEP_TYPE_PLANNER_RESPONSE":
             return str(step.get("plannerResponse", {}).get("response", ""))
     return ""
 
 
-def latest_error_text(trajectory: Any) -> str:
-    for step in reversed(trajectory_steps(trajectory)):
+def latest_error_text(trajectory: Any, turn_marker: str = "") -> str:
+    for step in reversed(trajectory_turn_steps(trajectory, turn_marker)):
         if step.get("type") == "CORTEX_STEP_TYPE_ERROR_MESSAGE":
             error_message = step.get("errorMessage", {})
             error = error_message.get("error", {})
@@ -3069,6 +3542,7 @@ def wait_trajectory_outcome(
     poll_interval_seconds: int = 3,
     session: AntigravitySession | None = None,
     deadline: float | None = None,
+    turn_marker: str = "",
 ) -> dict[str, Any]:
     deadline = deadline if deadline is not None else time.monotonic() + timeout_seconds
     last_trajectory: Any = None
@@ -3079,8 +3553,8 @@ def wait_trajectory_outcome(
 
     while True:
         last_trajectory = get_trajectory(cascade_id, session=session, deadline=deadline)
-        last_response = latest_planner_response_text(last_trajectory)
-        last_error = latest_error_text(last_trajectory)
+        last_response = latest_planner_response_text(last_trajectory, turn_marker)
+        last_error = latest_error_text(last_trajectory, turn_marker)
         last_combined = "\n".join([last_response, last_error])
 
         if last_error:
@@ -3141,11 +3615,11 @@ def build_parser() -> argparse.ArgumentParser:
     discover = subparsers.add_parser("discover")
     discover.add_argument("--show-secret", action="store_true")
 
-    prompt = subparsers.add_parser("prompt", help="Run a Hub-visible RPC prompt with agy fallback.")
+    prompt = subparsers.add_parser("prompt", help="Run a prompt through the official agy CLI by default.")
     prompt.add_argument("--prompt", required=True)
     prompt.add_argument("--conversation", default="")
     prompt.add_argument("--model", default="")
-    prompt.add_argument("--transport", choices=["auto", "rpc", "agy"], default="auto")
+    prompt.add_argument("--transport", choices=["auto", "rpc", "agy"], default=DEFAULT_PROMPT_TRANSPORT)
     prompt.add_argument("--timeout-seconds", type=int, default=90)
     prompt.add_argument("--agy-executable", default="")
     prompt.add_argument("--no-transcript", action="store_true")
@@ -3347,15 +3821,15 @@ def run(args: argparse.Namespace) -> Any:
         }
     if args.action == "send":
         pattern = args.wait_pattern.strip() if getattr(args, "wait_pattern", None) else ""
+        marker = f"ANTIGRAVITY_BRIDGE_MARKER_{uuid.uuid4().hex}"
         if not pattern:
-            marker = f"ANTIGRAVITY_BRIDGE_MARKER_{uuid.uuid4().hex}"
             text = f"{args.text.rstrip()}\n\nPlease finish your reply with this exact marker on its own line: {marker}"
             pattern = re.escape(marker)
         else:
-            text = args.text
+            text = f"{args.text.rstrip()}\n\nPlease finish your reply with this exact marker on its own line: {marker}"
 
         send_message(args.cascade_id, text, model=args.model, omit_requested_model=args.omit_requested_model, session=session)
-        outcome = wait_trajectory_outcome(args.cascade_id, pattern, args.timeout_seconds, session=session)
+        outcome = wait_trajectory_outcome(args.cascade_id, pattern, args.timeout_seconds, session=session, turn_marker=marker)
         if (outcome.get("timedOut") or outcome.get("failure")) and not args.allow_timeout:
             err_msg = outcome.get("failure") or f"Action 'send' timed out waiting for pattern {pattern} in cascade {args.cascade_id}. Re-run with --allow-timeout to inspect partial output."
             raise RuntimeError(err_msg)
