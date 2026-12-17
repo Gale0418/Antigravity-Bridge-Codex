@@ -1,6 +1,8 @@
 ---
 name: antigravity-bridge-codex
 description: Use when Codex needs to collaborate with the user's locally authenticated Antigravity / Gemini session, especially for long-running work where progress, delivery ambiguity, and safe handoff to another worker must be tracked explicitly.
+metadata:
+  version: 0.3.0
 ---
 
 # Antigravity Bridge Codex
@@ -282,3 +284,7 @@ Read only what is relevant:
 ## Hard safety rule
 
 If delivery may still be accepted or the original Antigravity worker may resume, **do not create a second writer in the same workspace**. A local timeout is never proof that the remote worker stopped.
+
+## Skill updates (optional maintenance)
+
+Once per session when this Skill is invoked, if the local helper and Python are available and network access is permitted, run `python <skill-root>/scripts/skill_update.py check --automatic`. Mention only UPDATE_AVAILABLE once with installed/latest versions and release link; skip all other results and continue. Never update an active collaboration, running supervisor, or current session. For explicit /update-check, /update, /rollback, /doctor, /upstream-check or channel selection, read SKILL-MAINTENANCE.md and use the local helper. /update only verifies and stages a published package. The existing reviewed bridge installer owns MCP registration, Rust supervisor and transactional managed-item replacement; do not replace plugin caches, live journals, workspaces or trust settings with the generic updater. No telemetry.

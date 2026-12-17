@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "repository": "Gale0418/Antigravity-Bridge-Codex",
+  "skill": "antigravity-bridge-codex",
+  "version": "0.3.0",
+  "mode": "installer",
+  "auto_check": true,
+  "private": false,
+  "tag_prefix": "skill-v",
+  "package_root": ".",
+  "package_paths": [
+    "SKILL.md",
+    "skill-update.json",
+    "SKILL-MAINTENANCE.md",
+    "LICENSE",
+    ".codex-plugin",
+    ".mcp.json",
+    "agents",
+    "assets",
+    "mcp",
+    "references",
+    "rust",
+    "scripts",
+    "skills"
+  ]
+}

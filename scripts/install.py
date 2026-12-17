@@ -16,11 +16,14 @@ from typing import Callable
 
 
 REQUIRED_SKILL_ITEMS = ("SKILL.md", "scripts", "mcp")
-OPTIONAL_SKILL_ITEMS = ("agents", "assets", "references", ".mcp.json")
+OPTIONAL_SKILL_ITEMS = ("agents", "assets", "references", ".mcp.json", "skill-update.json", "SKILL-MAINTENANCE.md", "LICENSE")
 SKILL_ITEMS = REQUIRED_SKILL_ITEMS + OPTIONAL_SKILL_ITEMS
 PLUGIN_ITEMS = (
     ".codex-plugin",
     "SKILL.md",
+    "skill-update.json",
+    "SKILL-MAINTENANCE.md",
+    "LICENSE",
     "agents",
     "assets",
     "references",
@@ -434,7 +437,7 @@ def main(
     normalize_mcp_manifest(plugin_root / ".mcp.json")
 
     plugin_manifest = json.loads(installed_plugin_manifest_path.read_text(encoding="utf-8"))
-    plugin_manifest["version"] = f"0.1.0+codex.{datetime.now().strftime('%Y%m%d%H%M%S')}"
+    plugin_manifest["version"] = plugin_manifest.get("version", "0.1.0").split("+", 1)[0] + f"+codex.{datetime.now().strftime('%Y%m%d%H%M%S')}"
     installed_plugin_manifest_path.parent.mkdir(parents=True, exist_ok=True)
     installed_plugin_manifest_path.write_text(
         json.dumps(plugin_manifest, indent=2, ensure_ascii=False) + "\n",

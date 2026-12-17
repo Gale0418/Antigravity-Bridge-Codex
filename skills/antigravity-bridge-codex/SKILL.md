@@ -1,6 +1,8 @@
 ---
 name: antigravity-bridge-codex
 description: Use when Codex needs to reconnect a locally logged-in Antigravity session, talk to Gemini through the standalone language server, run capability or multi-turn collaboration checks, coordinate a shared workspace task where Codex supervises Gemini, or recover Antigravity Bridge Codex MCP tools from the plugin package.
+metadata:
+  version: 0.3.0
 ---
 
 # Antigravity Bridge Codex Plugin Entry
@@ -16,3 +18,5 @@ Resolve bundled resources from the plugin root after reading the canonical skill
 - `../../.mcp.json` for the packaged MCP server declaration
 
 If the canonical root skill is unavailable, stop and report that the plugin package is incomplete instead of inventing bridge steps.
+
+Maintenance is in the canonical root Skill; resolve the updater at `../../scripts/skill_update.py`. Check once only.

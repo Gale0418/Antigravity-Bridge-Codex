@@ -45,3 +45,7 @@ See the [skill guide](SKILL.md) for delegation, request IDs, and delivery recove
 ## License
 
 MIT
+
+## Skill OTA maintenance
+
+Daily cached version notice, verified release staging, channels, Doctor and upstream-check: [SKILL-MAINTENANCE.md](SKILL-MAINTENANCE.md). The bridge's existing installer owns runtime changes and MCP registration.

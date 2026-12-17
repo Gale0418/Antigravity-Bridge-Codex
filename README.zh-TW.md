@@ -45,3 +45,7 @@ Prompt 預設使用官方 `agy` CLI。在 Codex 內使用 `antigravity_prompt` M
 ## License
 
 MIT
+
+## 技能更新
+
+支援每日版本提醒、正式套件驗證與分階段更新；不直接修改運作中的 MCP、監工或任務資料。詳見 [維護說明](SKILL-MAINTENANCE.md)。
