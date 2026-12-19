@@ -48,4 +48,4 @@ MIT
 
 ## Skill OTA maintenance
 
-Daily cached version notice, verified release staging, channels, Doctor and upstream-check: [SKILL-MAINTENANCE.md](SKILL-MAINTENANCE.md). The bridge's existing installer owns runtime changes and MCP registration.
+[Check for updates and verify a download](SKILL-MAINTENANCE.md). Use the bridge installer to apply it.
